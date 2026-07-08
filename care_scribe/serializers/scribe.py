@@ -1,32 +1,11 @@
+from django.utils import timezone
 from rest_framework import serializers
+
+from care.emr.models.organization import FacilityOrganizationUser
 from care.facility.models.facility import Facility
-from care.emr.models.encounter import Encounter
-from care.emr.models.patient import Patient
 from care.users.models import User
-from care_scribe.serializers.base import FacilitySerializer
 from care_scribe.models.scribe import Scribe
-from care_scribe.models.scribe_file import ScribeFile
-from care_scribe.serializers.scribe_file import ScribeFileUploadUpdateSerializer
-
-
-class ScribePatientSerializer(serializers.ModelSerializer):
-    class Meta:
-        model = Patient
-        fields = [
-            "external_id",
-            "name",
-        ]
-
-
-class ScribeEncounterSerializer(serializers.ModelSerializer):
-    patient = ScribePatientSerializer(read_only=True)
-
-    class Meta:
-        model = Encounter
-        fields = [
-            "external_id",
-            "patient",
-        ]
+from care_scribe.settings import plugin_settings
 
 
 class ScribeUserSerializer(serializers.ModelSerializer):
@@ -35,133 +14,89 @@ class ScribeUserSerializer(serializers.ModelSerializer):
         fields = ["first_name", "username", "last_name", "read_profile_picture_url"]
 
 
-class ScribeSerializer(serializers.ModelSerializer):
+class ScribeSessionListSerializer(serializers.ModelSerializer):
+    id = serializers.UUIDField(source="external_id", read_only=True)
 
-    requested_in_facility_id = serializers.CharField(write_only=True, required=False)
-    requested_in_encounter_id = serializers.CharField(write_only=True, required=False)
-    requested_in_facility = FacilitySerializer(read_only=True)
-    requested_in_encounter = ScribeEncounterSerializer(read_only=True)
-    requested_by = ScribeUserSerializer(read_only=True)
-    processed_ai_response = serializers.JSONField(write_only=True, required=False)
-    benchmark = serializers.BooleanField(
-        write_only=True,
-        required=False,
-        help_text="Whether the scribe request is for benchmarking purposes.",
-    )
+    class Meta:
+        model = Scribe
+        fields = ["id", "status", "created_date", "committed_at"]
 
-    audio = serializers.SerializerMethodField()
-    documents = serializers.SerializerMethodField()
+
+class ScribeSessionDetailSerializer(serializers.ModelSerializer):
+    id = serializers.UUIDField(source="external_id", read_only=True)
+    updated_at = serializers.DateTimeField(source="modified_date", read_only=True)
 
     class Meta:
         model = Scribe
         fields = [
-            "external_id",
-            "requested_by",
-            "requested_in_facility",
-            "requested_in_facility_id",
-            "requested_in_encounter",
-            "requested_in_encounter_id",
+            "id",
+            "status",
+            "config",
             "transcript",
             "ai_response",
-            "status",
-            "form_data",
-            "audio",
-            "prompt",
-            "text",
-            "meta",
-            "created_date",
-            "modified_date",
-            "documents",
-            "processed_ai_response",
-            "benchmark",
-            "chat_model",
-            "audio_model",
-            "chat_model_temperature",
-            "transcript_only",
-            "is_feedback_positive",
-            "feedback_comments",
-        ]
-        read_only_fields = [
-            "external_id",
-            "requested_by",
-            "requested_in_facility",
-            "ai_response",
-            "audio",
-            "created_date",
-            "modified_date",
-            "documents",
+            "outcomes",
+            "updated_at",
         ]
 
-    def save(self, **kwargs):
-        facility_id = self.validated_data.get("requested_in_facility_id", None)
-        encounter_id = self.validated_data.get("requested_in_encounter_id", None)
-        processed_ai_response = self.validated_data.pop("processed_ai_response", None)
-        benchmark = self.validated_data.pop("benchmark", False) or (self.instance.meta.get("benchmark", False) if self.instance else False)
 
-        user = self.context["request"].user
+class ScribeSessionCreateSerializer(serializers.ModelSerializer):
+    attestation = serializers.BooleanField(write_only=True)
+    facility_id = serializers.CharField(write_only=True)
 
-        if not user:
-            raise serializers.ValidationError({"user": "User is required to create a scribe request."})
+    class Meta:
+        model = Scribe
+        fields = ["attestation", "facility_id"]
 
-        if facility_id:
-            self.validated_data["requested_in_facility"] = Facility.objects.filter(external_id=facility_id).first()
-        if encounter_id:
-            self.validated_data["requested_in_encounter"] = Encounter.objects.filter(external_id=encounter_id).first()
-        if processed_ai_response:
-            # update the latest processing entry with the processed_ai_response
-            latest_processing = self.instance.meta.get("processings", [])[-1] if self.instance and self.instance.meta.get("processings", []) else {}
-            latest_processing["processed_ai_response"] = processed_ai_response
-            # update meta with the updated processings list
-            self.validated_data["meta"] = {
-                **self.instance.meta,
-                "processings": [
-                    *(self.instance.meta.get("processings", [])[:-1] if self.instance and self.instance.meta.get("processings", []) else []),
-                    latest_processing
-                ]} if self.instance else {"processings": [latest_processing]}
-
-        if benchmark:
-            if user.is_superuser:
-                self.validated_data["meta"] = {**(self.instance.meta if self.instance else {}), "benchmark": benchmark}
-            else:
-                raise serializers.ValidationError(
-                    {"benchmark": "You do not have permission to create a benchmark scribe request."}
-                )
-
-        if (self.validated_data.get("chat_model", None) or self.validated_data.get("audio_model", None) or self.validated_data.get("chat_model_temperature", None)) and not user.is_superuser:
+    def validate_attestation(self, value):
+        if not value:
             raise serializers.ValidationError(
-                {"chat_model": "You do not have permission to set custom chat or audio models."}
+                "Attestation is required to start a scribe session."
             )
+        return value
 
-        if not benchmark:
-            if (self.instance and not self.instance.requested_in_facility) and not self.validated_data["requested_in_facility"]:
-                raise serializers.ValidationError({"requested_in_facility": "Invalid facility ID"})
-
-            transcript_only = self.validated_data.get(
-                "transcript_only",
-                self.instance.transcript_only if self.instance else False,
+    def validate(self, attrs):
+        user = self.context["request"].user
+        facility = Facility.objects.filter(external_id=attrs["facility_id"]).first()
+        if not facility:
+            raise serializers.ValidationError({"facility_id": "Invalid facility ID"})
+        if not FacilityOrganizationUser.objects.filter(
+            user=user, organization__facility=facility
+        ).exists():
+            raise serializers.ValidationError(
+                {"facility_id": "User does not belong to the facility."}
             )
-            if not transcript_only and (self.instance and not self.instance.requested_in_encounter) and not self.validated_data.get("requested_in_encounter"):
-                raise serializers.ValidationError({"requested_in_encounter": "Invalid encounter ID"})
+        attrs["facility"] = facility
+        return attrs
 
-        self.validated_data.pop("requested_in_facility_id", None)
-        self.validated_data.pop("requested_in_encounter_id", None)
+    def create(self, validated_data):
+        user = self.context["request"].user
+        return Scribe.objects.create(
+            requested_by=user,
+            requested_in_facility=validated_data["facility"],
+            attested_at=timezone.now(),
+            config={"poll_ms": plugin_settings.SCRIBE_POLL_MS},
+        )
 
-        return super().save(**kwargs)
+    def to_representation(self, instance):
+        return ScribeSessionDetailSerializer(instance, context=self.context).data
 
-    def get_audio(self, obj):
-        audio_file_ids = obj.audio_file_ids
-        if not audio_file_ids:
-            return []
 
-        audio_files = ScribeFile.objects.filter(external_id__in=audio_file_ids)
+class ScribeSessionUpdateSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Scribe
+        fields = ["status", "outcomes", "feedback"]
 
-        return ScribeFileUploadUpdateSerializer(audio_files, many=True).data if audio_files else []
+    def validate_status(self, value):
+        if value not in (Scribe.Status.COMMITTED, Scribe.Status.ABANDONED):
+            raise serializers.ValidationError(
+                "Status can only be set to committed or abandoned."
+            )
+        return value
 
-    def get_documents(self, obj):
-        document_file_ids = obj.document_file_ids
-        if not document_file_ids:
-            return []
+    def update(self, instance, validated_data):
+        if validated_data.get("status") == Scribe.Status.COMMITTED:
+            instance.committed_at = timezone.now()
+        return super().update(instance, validated_data)
 
-        document_files = ScribeFile.objects.filter(external_id__in=document_file_ids)
-
-        return ScribeFileUploadUpdateSerializer(document_files, many=True).data if document_files else []
+    def to_representation(self, instance):
+        return ScribeSessionDetailSerializer(instance, context=self.context).data

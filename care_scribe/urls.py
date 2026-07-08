@@ -1,12 +1,33 @@
+from django.urls import path
 from rest_framework.routers import DefaultRouter
 
-from care_scribe.viewsets.scribe_quota import ScribeQuotaViewSet
-from care_scribe.viewsets.scribe import ScribeViewset
+from care_scribe.viewsets.scribe import (
+    ExtractView,
+    JobStatusView,
+    ScribeViewset,
+    TranscribeView,
+)
 from care_scribe.viewsets.scribe_file import FileUploadViewSet
+from care_scribe.viewsets.scribe_quota import ScribeQuotaViewSet
 
 router = DefaultRouter()
-router.register("scribe", ScribeViewset)
+router.register("scribe/sessions", ScribeViewset)
 router.register("quota", ScribeQuotaViewSet)
-router.register("scribe_file", FileUploadViewSet)
 
-urlpatterns = router.urls
+files_list = FileUploadViewSet.as_view({"post": "create"})
+files_detail = FileUploadViewSet.as_view({"get": "retrieve", "patch": "partial_update"})
+
+urlpatterns = [
+    *router.urls,
+    path("scribe/transcribe", TranscribeView.as_view()),
+    path("scribe/extract", ExtractView.as_view()),
+    path("scribe/jobs/<str:job_id>", JobStatusView.as_view()),
+    path(
+        "scribe/sessions/<uuid:session_external_id>/files",
+        files_list,
+    ),
+    path(
+        "scribe/sessions/<uuid:session_external_id>/files/<uuid:external_id>",
+        files_detail,
+    ),
+]

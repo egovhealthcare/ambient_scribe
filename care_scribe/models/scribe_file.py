@@ -3,9 +3,10 @@ from uuid import uuid4
 
 from django.contrib.auth import get_user_model
 from django.db import models
-from care.utils.models.base import BaseModel
+
 from care.emr.utils.file_manager import S3FilesManager
 from care.utils.csp.config import BucketType
+from care.utils.models.base import BaseModel
 from care.utils.models.validators import parse_file_extension
 
 User = get_user_model()
@@ -33,6 +34,13 @@ class ScribeFile(BaseModel):
     )
 
     meta = models.JSONField(default=dict)
+
+    session = models.ForeignKey(
+        "care_scribe.Scribe",
+        null=True,
+        on_delete=models.CASCADE,
+        related_name="files",
+    )
 
     files_manager = S3FilesManager(BucketType.PATIENT)
 

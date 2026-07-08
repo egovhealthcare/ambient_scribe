@@ -1,9 +1,10 @@
 import jsonschema
-from care.utils.models.base import BaseModel
-from care.facility.models.facility import Facility
-from care.emr.models.encounter import Encounter
 from django.contrib.auth import get_user_model
 from django.db import models
+
+from care.emr.models.encounter import Encounter
+from care.facility.models.facility import Facility
+from care.utils.models.base import BaseModel
 
 User = get_user_model()
 
@@ -147,7 +148,7 @@ class Scribe(BaseModel):
         from care_scribe.models.scribe_file import ScribeFile
 
         return ScribeFile.objects.filter(
-            associating_id=self.external_id,
+            session=self,
             file_type=ScribeFile.FileType.SCRIBE_AUDIO,
             upload_completed=True,
         ).values_list("external_id", flat=True)
@@ -157,7 +158,7 @@ class Scribe(BaseModel):
         from care_scribe.models.scribe_file import ScribeFile
 
         return ScribeFile.objects.filter(
-            associating_id=self.external_id,
+            session=self,
             file_type=ScribeFile.FileType.SCRIBE_DOCUMENT,
             upload_completed=True,
         ).values_list("external_id", flat=True)

@@ -3,13 +3,8 @@ from care.utils.models.base import BaseModel
 from care.facility.models.facility import Facility
 from django.contrib.auth import get_user_model
 from django.db import models
-from django.utils import timezone
 from django.core.exceptions import ValidationError
-from django.db.models import Sum, F, ExpressionWrapper, IntegerField
 User = get_user_model()
-
-start_of_month = timezone.now().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-end_of_month = (start_of_month + timezone.timedelta(days=31)).replace(day=1) - timezone.timedelta(seconds=1)
 
 class ScribeQuota(BaseModel):
     created_by = models.ForeignKey(User, on_delete=models.CASCADE, related_name="created_scribe_quota", null=True, blank=True)
@@ -42,19 +37,6 @@ class ScribeQuota(BaseModel):
         if self.user and not self.facility and ScribeQuota.objects.filter(user=self.user, facility=None).exclude(pk=self.pk).exists():
             raise ValidationError("The user already has an independent quota")
 
-
-    def calculate_used(self, from_date=start_of_month, to_date=end_of_month):
-        qs = self.facility.scribe_set.filter(created_date__range=(from_date, to_date))
-        if self.user:
-            qs = qs.filter(requested_by=self.user)
-        sum_expr = ExpressionWrapper(
-            F('chat_input_tokens') + F('chat_output_tokens'),
-            output_field=IntegerField()
-        )
-        total_tokens = qs.aggregate(total_tokens=Sum(sum_expr))['total_tokens'] or 0
-
-        self.used = total_tokens
-        self.save(update_fields=["used"])
 
     def __str__(self):
         return f"{self.user.username if self.user else self.facility.name} - {self.tokens} tokens"

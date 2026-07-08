@@ -1,15 +1,23 @@
 from rest_framework import serializers
 
 from care.facility.models.facility import Facility
-from care_scribe.serializers.base import FacilitySerializer
 from care_scribe.models.scribe_quota import ScribeQuota
+from care_scribe.quota import used
+from care_scribe.serializers.base import FacilitySerializer
 from care_scribe.serializers.scribe import ScribeUserSerializer
+
 
 class ScribeQuotaSerializer(serializers.ModelSerializer):
     facility = FacilitySerializer(read_only=True)
     facility_external_id = serializers.CharField(write_only=True, required=False)
     user = ScribeUserSerializer(read_only=True)
     created_by = ScribeUserSerializer(read_only=True)
+    used = serializers.SerializerMethodField()
+
+    def get_used(self, obj):
+        if obj.user:
+            return used(user=obj.user_id, facility=obj.facility_id)
+        return used(facility=obj.facility_id)
 
     class Meta:
         model = ScribeQuota
@@ -42,10 +50,10 @@ class ScribeQuotaSerializer(serializers.ModelSerializer):
 
             facility = Facility.objects.filter(external_id=facility_external_id).first()
             if not facility:
-                raise serializers.ValidationError(f"Facility does not exist.")
+                raise serializers.ValidationError("Facility does not exist.")
 
             if ScribeQuota.objects.filter(facility__external_id=facility_external_id, user=None).exists():
-                raise serializers.ValidationError(f"A Scribe Quota already exists for this facility.")
+                raise serializers.ValidationError("A Scribe Quota already exists for this facility.")
 
             attrs["facility"] = facility
 

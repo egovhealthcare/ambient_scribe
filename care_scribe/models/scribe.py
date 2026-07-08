@@ -115,7 +115,8 @@ class Scribe(BaseModel):
     requested_in_encounter = models.ForeignKey(Encounter, null=True, on_delete=models.SET_NULL)
 
     form_data = models.JSONField(validators=[validate_json_schema], null=True, blank=True)
-    transcript = models.TextField(null=True, blank=True)
+    legacy_transcript = models.TextField(null=True, blank=True)
+    transcript = models.JSONField(default=dict)
     text = models.TextField(null=True, blank=True)
     ai_response = models.JSONField(null=True, blank=True, default=dict)
     status = models.CharField(max_length=50, choices=Status.choices, default=Status.CREATED)
@@ -133,6 +134,17 @@ class Scribe(BaseModel):
     feedback_comments = models.TextField(null=True, blank=True, help_text="Details of the feedback provided by the user")
     chat_input_tokens = models.IntegerField(null=True, blank=True, help_text="Number of tokens used in the chat input")
     chat_output_tokens = models.IntegerField(null=True, blank=True, help_text="Number of tokens used in the chat output")
+
+    config = models.JSONField(default=dict)
+    outcomes = models.JSONField(default=dict)
+    feedback = models.JSONField(default=dict)
+    attested_at = models.DateTimeField(null=True, blank=True)
+    committed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["requested_by", "-created_date"]),
+        ]
 
     @property
     def audio_file_ids(self):

@@ -7,7 +7,7 @@ from care_scribe.models.scribe_request_log import ScribeRequestLog
 
 @admin.register(Scribe)
 class ScribeAdmin(admin.ModelAdmin):
-    search_fields = ["requested_by__username", "transcript", "status"]
+    search_fields = ["requested_by__username", "external_id", "status"]
 
 
 @admin.register(ScribeFile)

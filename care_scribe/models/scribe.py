@@ -102,13 +102,9 @@ def validate_json_schema_meta(value):
 
 class Scribe(BaseModel):
     class Status(models.TextChoices):
-        CREATED = "CREATED"
-        READY = "READY"
-        GENERATING_TRANSCRIPT = "GENERATING_TRANSCRIPT"
-        GENERATING_AI_RESPONSE = "GENERATING_AI_RESPONSE"
-        COMPLETED = "COMPLETED"
-        REFUSED = "REFUSED"
-        FAILED = "FAILED"
+        ACTIVE = "active"
+        COMMITTED = "committed"
+        ABANDONED = "abandoned"
 
     requested_by = models.ForeignKey(User, null=True, on_delete=models.SET_NULL)
     requested_in_facility = models.ForeignKey(Facility, null=True, on_delete=models.SET_NULL)
@@ -119,7 +115,7 @@ class Scribe(BaseModel):
     transcript = models.JSONField(default=dict)
     text = models.TextField(null=True, blank=True)
     ai_response = models.JSONField(null=True, blank=True, default=dict)
-    status = models.CharField(max_length=50, choices=Status.choices, default=Status.CREATED)
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.ACTIVE)
     prompt = models.TextField(null=True, blank=True)
     meta = models.JSONField(null=True, blank=True, default=dict, validators=[validate_json_schema_meta])
     chat_model = models.CharField(max_length=100, null=True, blank=True)

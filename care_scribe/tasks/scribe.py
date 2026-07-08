@@ -1,22 +1,23 @@
 import base64
-import datetime
 import json
 import logging
-import io
 import re
 import textwrap
+from datetime import datetime, timedelta
 from time import perf_counter
+
 from celery import shared_task
 from django.conf import settings
-from openai import OpenAI, AzureOpenAI
-from care_scribe.models.scribe_quota import ScribeQuota
-from care_scribe.models.scribe import Scribe
-from care_scribe.models.scribe_file import ScribeFile
-from care_scribe.settings import plugin_settings
-from google.genai import types
+from django.db.models.expressions import RawSQL
+from django.utils import timezone
 from google import genai
+from google.genai import types
 from google.oauth2 import service_account
 
+from care_scribe.models.scribe import Scribe
+from care_scribe.models.scribe_file import ScribeFile
+from care_scribe.models.scribe_request_log import ScribeRequestLog
+from care_scribe.settings import plugin_settings
 from care_scribe.utils import hash_string
 
 logger = logging.getLogger(__name__)
@@ -26,6 +27,28 @@ TRANSCRIPT_ONLY_TRANSCRIBE_TEMPERATURE = 0.1
 # Derived, not a setting: guarantees the job lease always outlives the Celery
 # soft time limit, so a long provider call is never falsely reclaimed as stale.
 JOB_LEASE_SECONDS = settings.CELERY_TASK_SOFT_TIME_LIMIT + 300
+
+DEFAULT_EXTRACT_PROMPT = textwrap.dedent(
+    """
+    You will receive a patient's encounter in the form of text, audio, or image. Your task is to extract all relevant data and populate the specified form fields accordingly. Follow the instructions and rules meticulously to ensure accuracy and compliance.
+
+    Instructions:
+    1. Analyze the encounter content thoroughly to identify and extract valid data.
+    2. Use readable terms for coded entries (e.g., convert “A32Q Brain Hemorrhage” to “Brain Hemorrhage”).
+    3. If the encounter contains non-English content, translate it to English before processing.
+    4. If the audio or image contains no relevant data, return an empty string for the transcription field, and do not assume any context or information.
+    5. You do not have to fill all fields. Only fill the fields that are relevant to the encounter. Let the rest have a null value.
+
+    Notes Handling:
+    - Populate the `note` field only if there is additional context that cannot be captured in the `value`.
+    - For example, if the encounter states, “Patient's SPO2 is 20%, but had spiked to 50% an hour ago,” then you should fill `value: 20%` and `note: Spiked to 50% an hour ago`.
+    - If the encounter simply states, “Patient's SPO2 is 20%,” set note as null.
+    - If additional context does not exist beyond the value, set `note` field to null.
+
+    Current Date and Time: {current_date_time}
+"""
+)
+
 
 def _google_credentials():
     b64_credentials = plugin_settings.SCRIBE_GOOGLE_APPLICATION_CREDENTIALS_B64
@@ -57,16 +80,28 @@ def _google_credentials():
             f"({e})"
         ) from e
 
+
+def ai_client():
+    return genai.Client(
+        vertexai=True,
+        project=plugin_settings.SCRIBE_GOOGLE_PROJECT_ID,
+        location=plugin_settings.SCRIBE_GOOGLE_LOCATION,
+        credentials=_google_credentials(),
+    )
+
+
 def _normalize_google_transcription_usage(usage_metadata):
     if usage_metadata is None:
         return None
     details = usage_metadata.prompt_tokens_details or []
     audio_tokens = sum(
-        d.token_count for d in details
+        d.token_count
+        for d in details
         if d.modality == types.MediaModality.AUDIO and d.token_count is not None
     )
     text_tokens = sum(
-        d.token_count for d in details
+        d.token_count
+        for d in details
         if d.modality == types.MediaModality.TEXT and d.token_count is not None
     )
     return {
@@ -79,18 +114,56 @@ def _normalize_google_transcription_usage(usage_metadata):
     }
 
 
-def _normalize_openai_transcription_usage(usage):
-    if usage is None:
-        return None
-    details = getattr(usage, "input_token_details", None)
+def _spec_usage_from_normalized(usage):
+    """Map a _normalize_google_transcription_usage dict onto the spec keys."""
+    usage = usage or {}
     return {
-        "input_tokens": getattr(usage, "input_tokens", None),
-        "audio_input_tokens": getattr(details, "audio_tokens", None) if details else None,
-        "text_input_tokens": getattr(details, "text_tokens", None) if details else None,
-        "output_tokens": getattr(usage, "output_tokens", None),
-        "total_tokens": getattr(usage, "total_tokens", None),
-        "cached_tokens": None,
+        "input_text": usage.get("text_input_tokens") or 0,
+        "input_audio": usage.get("audio_input_tokens") or 0,
+        "input_image": 0,
+        "output": usage.get("output_tokens") or 0,
     }
+
+
+def _spec_usage_from_metadata(usage_metadata):
+    """Build the spec-key token_usage straight from a Gemini usage_metadata."""
+    details = (usage_metadata.prompt_tokens_details or []) if usage_metadata else []
+
+    def by_modality(modality):
+        return sum(
+            d.token_count
+            for d in details
+            if d.modality == modality and d.token_count is not None
+        )
+
+    return {
+        "input_text": by_modality(types.MediaModality.TEXT),
+        "input_audio": by_modality(types.MediaModality.AUDIO),
+        "input_image": by_modality(types.MediaModality.IMAGE),
+        "output": (usage_metadata.candidates_token_count if usage_metadata else 0) or 0,
+    }
+
+
+def _text_part(text):
+    return types.Content(role="user", parts=[types.Part.from_text(text=text)])
+
+
+def _file_part(file_object, kind):
+    """Build a Gemini content part from a stored file. MIME comes from the
+    stored ``mime_type`` (source of truth), never the internal_name extension."""
+    _, file_data = file_object.files_manager.file_contents(file_object)
+    return types.Content(
+        role="user",
+        parts=[
+            types.Part.from_text(text=f"{kind} : "),
+            types.Part.from_bytes(data=file_data, mime_type=file_object.mime_type),
+        ],
+    )
+
+
+def resolve_files(session, file_ids):
+    """Session-scoped file lookup. Never trust request-supplied ids alone."""
+    return ScribeFile.objects.filter(session=session, external_id__in=file_ids)
 
 
 def _google_llm_transcribe(audio_file_object, model_name, temperature=0):
@@ -106,9 +179,8 @@ def _google_llm_transcribe(audio_file_object, model_name, temperature=0):
     target_language = (plugin_settings.SCRIBE_TRANSCRIBE_LANGUAGE or "").strip()
 
     _, audio_data = audio_file_object.files_manager.file_contents(audio_file_object)
-    fmt = audio_file_object.internal_name.split(".")[-1]
 
-    client = ai_client("google")
+    client = ai_client()
     if target_language:
         prompt = (
             "You are an audio transcription engine. Transcribe the provided "
@@ -133,9 +205,7 @@ def _google_llm_transcribe(audio_file_object, model_name, temperature=0):
 
     # Cap output length as a hard safety net against runaway token-repetition
     audio_length_ms = audio_file_object.meta.get("length", 0) or 0
-    max_output_tokens = (
-        int(audio_length_ms / 1000 * 5) if audio_length_ms else None
-    )
+    max_output_tokens = int(audio_length_ms / 1000 * 5) if audio_length_ms else None
     response = client.models.generate_content(
         model=model_name,
         contents=[
@@ -145,7 +215,7 @@ def _google_llm_transcribe(audio_file_object, model_name, temperature=0):
                     types.Part.from_text(text=prompt),
                     types.Part.from_bytes(
                         data=audio_data,
-                        mime_type=f"audio/{fmt}",
+                        mime_type=audio_file_object.mime_type,
                     ),
                 ],
             )
@@ -173,697 +243,267 @@ def _google_llm_transcribe(audio_file_object, model_name, temperature=0):
         "allotted_output_tokens": max_output_tokens,
     }
 
-def transcribe_audio_file(audio_file_object, provider, audio_model, temperature=0):
-    """Transcribe a single audio file using the configured provider.
 
-    Returns a dict with ``text``, ``prompt``, ``usage`` and ``id`` keys.
-    ``prompt`` and ``usage`` may be ``None`` when the underlying provider does
-    not expose them (e.g. ``whisper-1``).
-    """
-    if provider == "google":
-        return _google_llm_transcribe(
-            audio_file_object, audio_model, temperature=temperature
+def _run_transcribe(session, payload, model):
+    text_parts = []
+    usage = {"input_text": 0, "input_audio": 0, "input_image": 0, "output": 0}
+    for audio_file_object in resolve_files(session, payload.get("file_ids", [])):
+        result = _google_llm_transcribe(
+            audio_file_object,
+            model,
+            temperature=TRANSCRIPT_ONLY_TRANSCRIBE_TEMPERATURE,
         )
-
-    client = ai_client(provider)
-    _, audio_file_data = audio_file_object.files_manager.file_contents(
-        audio_file_object
-    )
-    fmt = audio_file_object.internal_name.split(".")[-1]
-    buffer = io.BytesIO(audio_file_data)
-    buffer.name = "file." + fmt
-    # Only whisper-1 supports the /audio/translations endpoint.
-    # Newer models (gpt-4o-transcribe, gpt-4o-mini-transcribe, etc.) are
-    # transcription-only and must use /audio/transcriptions.
-    if audio_model == "whisper-1":
-        transcription = client.audio.translations.create(
-            model=audio_model, file=buffer, temperature=temperature
-        )
-    else:
-        transcription = client.audio.transcriptions.create(
-            model=audio_model, file=buffer, temperature=temperature
-        )
-    return {
-        "text": transcription.text,
-        "prompt": None,
-        "usage": _normalize_openai_transcription_usage(
-            getattr(transcription, "usage", None)
-        ),
-        "id": getattr(transcription, "_request_id", None),
-        "allotted_output_tokens": None,
-    }
+        if result["text"]:
+            text_parts.append(result["text"])
+        chunk_usage = _spec_usage_from_normalized(result["usage"])
+        for key in usage:
+            usage[key] += chunk_usage[key]
+    return {"text": "".join(text_parts)}, usage
 
 
-def _parse_provider_model(value: str):
-    """Split a 'provider/model-name' string into (provider, model).
+def _run_extract(session, payload, model):
+    temperature = payload.get("temperature") or 0
 
-    The model portion may itself contain '/' characters (kept intact).
-    """
-    if not value or "/" not in value:
-        raise ValueError(
-            f"Expected 'provider/model-name' format, got: {value!r}"
-        )
-    provider, model = value.split("/", 1)
-    if provider == "openai" and plugin_settings.SCRIBE_AZURE_API_KEY:
-        provider = "azure"
-    return provider, model
+    base_prompt = payload.get("prompt") or DEFAULT_EXTRACT_PROMPT
+    base_prompt = base_prompt.replace("{current_date_time}", datetime.now().isoformat())
 
-
-def ai_client(provider):
-    if provider == "azure":
-        AiClient = AzureOpenAI(
-            api_key=plugin_settings.SCRIBE_AZURE_API_KEY,
-            api_version=plugin_settings.SCRIBE_AZURE_API_VERSION,
-            azure_endpoint=plugin_settings.SCRIBE_AZURE_ENDPOINT,
-        )
-    elif provider == "openai":
-        AiClient = OpenAI(
-            api_key=plugin_settings.SCRIBE_OPENAI_API_KEY,
-        )
-
-    elif provider == "google":
-        AiClient = genai.Client(
-            vertexai=True,
-            project=plugin_settings.SCRIBE_GOOGLE_PROJECT_ID,
-            location=plugin_settings.SCRIBE_GOOGLE_LOCATION,
-            credentials=_google_credentials(),
-        )
-
-    else:
-        raise Exception("Invalid api provider")
-    return AiClient
-
-def chat_message(provider, role="user", text=None, file_object=None, file_type="audio"):
-    """ Generates a chat message compatible with the given AI provider client."""
-    if file_object:
-        _, file_data = file_object.files_manager.file_contents(file_object)
-        format = file_object.internal_name.split(".")[-1]
-        buffer = io.BytesIO(file_data)
-        buffer.name = "file." + format
-
-        if provider == "google":
-            return types.Content(
-                role="user",
-                parts=[
-                    types.Part.from_text(text=f"{file_type} : "),
-                    types.Part.from_bytes(
-                        data=file_data,
-                        mime_type=f"{file_type}/" + format,
-                    ),
-                ],
-            )
-        else:
-            encoded_string = base64.b64encode(file_data).decode("utf-8")
-
-            return {
-                "role": role,
-                "content": [{
-                    "type": f"{file_type}_url",
-                    f"{file_type}_url": {"url": f"data:{file_type}/{format};base64,{encoded_string}"},
-                }]
-            }
-
-    else:
-        if provider == "google":
-            return types.Content(role="user", parts=[types.Part.from_text(text=text)])
-        else:
-            return {"role": role, "content": [{"type": "text", "text": text}]}
-
-@shared_task
-def process_ai_form_fill(external_id):
-
-    form = Scribe.objects.get(external_id=external_id, status=Scribe.Status.READY)
-
-    processing = {
-        "created_date" : datetime.datetime.now().isoformat(),
-    }
-
-    base_prompt = textwrap.dedent(
-        """
-        You will receive a patient's encounter in the form of text, audio, or image. Your task is to extract all relevant data and populate the specified form fields accordingly. Follow the instructions and rules meticulously to ensure accuracy and compliance.
-
-        Instructions:
-        1. Analyze the encounter content thoroughly to identify and extract valid data.
-        2. Use readable terms for coded entries (e.g., convert “A32Q Brain Hemorrhage” to “Brain Hemorrhage”).
-        3. If the encounter contains non-English content, translate it to English before processing.
-        4. If the audio or image contains no relevant data, return an empty string for the transcription field, and do not assume any context or information.
-        5. You do not have to fill all fields. Only fill the fields that are relevant to the encounter. Let the rest have a null value.
-
-        Notes Handling:
-        - Populate the `note` field only if there is additional context that cannot be captured in the `value`.
-        - For example, if the encounter states, “Patient's SPO2 is 20%, but had spiked to 50% an hour ago,” then you should fill `value: 20%` and `note: Spiked to 50% an hour ago`.
-        - If the encounter simply states, “Patient's SPO2 is 20%,” set note as null.
-        - If additional context does not exist beyond the value, set `note` field to null.
-
-        Current Date and Time: {current_date_time}
-    """
-    )
-    if form.prompt:
-        base_prompt = form.prompt
-    base_prompt = base_prompt.replace("{current_date_time}", datetime.datetime.now().isoformat())
-
-    is_benchmark = form.meta.get("benchmark", False)
-
-    # Verify if the user/facility has not exceeded their quota and has accepted the terms and conditions
-    user_quota = None
-    facility_quota = None
-
-    if not form.audio_file_ids and not form.document_file_ids:
-        processing["error"] = "No audio or documents associated with the Scribe. Your upload might have failed."
-        form.meta["processings"] = [
-            *form.meta.get("processings", []),
-            processing
-        ]
-        form.status = Scribe.Status.FAILED
-        form.save()
-        return
-
-    if not is_benchmark:
-        user_quota = ScribeQuota.objects.filter(user=form.requested_by, facility=form.requested_in_facility).first()
-        facility_quota = ScribeQuota.objects.filter(user=None, facility=form.requested_in_facility).first()
-
-        logger.info(f"=== Found user quota {user_quota.external_id if user_quota else 'None'} ===")
-        logger.info(f"=== Found facility quota {facility_quota.external_id if facility_quota else 'None'} ===")
-
-        # recalculate used quota. This prevents edge cases where quota was exceeded last month and this is the first request this month
-        if facility_quota:
-            facility_quota.calculate_used()
-        if user_quota:
-            user_quota.calculate_used()
-
-        error = None
-
-        if not facility_quota:
-            error = "Facility does not have a scribe quota."
-
-        if not user_quota:
-            error = "User does not have a scribe quota."
-
-        tnc = plugin_settings.SCRIBE_TNC
-        tnc_hash = hash_string(tnc)
-
-        if user_quota.tnc_hash != tnc_hash:
-            error = "User has not accepted the latest terms and conditions."
-            logger.info(f"User TNC hash: {user_quota.tnc_hash if user_quota else 'None'}, Current TNC hash: {tnc_hash}")
-
-        if facility_quota.used >= facility_quota.tokens:
-            error = "Facility has exceeded its scribe quota."
-
-        if user_quota.used >= facility_quota.tokens_per_user:
-            error = "User has exceeded their scribe quota."
-
-        if not facility_quota.allow_ocr and not user_quota.allow_ocr and len(form.document_file_ids) > 0:
-            error = "OCR is not enabled for this user or facility."
-
-        if form.transcript_only:
-            if not facility_quota.allow_notes_scribe and not user_quota.allow_notes_scribe:
-                error = "Notes scribe is not enabled for this user or facility."
-        elif not facility_quota.allow_scribe and not user_quota.allow_scribe:
-            error = "Scribe is not enabled for this user or facility."
-
-        if error:
-            processing["error"] = error
-            form.meta["processings"] = [
-                *form.meta.get("processings", []),
-                processing
-            ]
-            form.status = Scribe.Status.FAILED
-            form.save()
-            return
-
-    chat_provider, chat_model = _parse_provider_model(
-        plugin_settings.SCRIBE_CHAT_MODEL_NAME
-    )
-    transcribe_provider, transcribe_model = _parse_provider_model(
-        plugin_settings.SCRIBE_TRANSCRIBE_MODEL_NAME
-    )
-    temperature = 0
-
-    if form.chat_model:
-        chat_provider, chat_model = _parse_provider_model(form.chat_model)
-
-    if form.audio_model:
-        # Form override may be either "provider/model" or just a model name
-        if "/" in form.audio_model:
-            transcribe_provider, transcribe_model = _parse_provider_model(
-                form.audio_model
-            )
-        else:
-            transcribe_model = form.audio_model
-
-    if form.chat_model_temperature is not None:
-        temperature = form.chat_model_temperature
-
-    processing["transcribe_provider"] = transcribe_provider
-    processing["transcribe_model"] = (
-        transcribe_model
-        if form.transcript_only or chat_provider != "google"
-        else None
-    )
-    processing["form_data"] = form.form_data
-
-    if not form.transcript_only:
-        processing["chat_provider"] = chat_provider
-        processing["chat_model"] = chat_model
-
-    audio_files = ScribeFile.objects.filter(external_id__in=form.audio_file_ids)
-    total_audio_duration = sum(file.meta.get("length", 0) for file in audio_files)
-
-    if form.transcript_only:
-        logger.info(f"=== Processing transcript-only Scribe {form.external_id} ===")
-        processing["transcript_only"] = True
-        processing["audio_duration"] = total_audio_duration
-        try:
-            form.status = Scribe.Status.GENERATING_TRANSCRIPT
-            form.save()
-            transcript = form.transcript or ""
-            if not transcript:
-                transcription_start = perf_counter()
-                transcription_prompt = None
-                input_tokens_total = 0
-                output_tokens_total = 0
-                total_tokens_total = 0
-                audio_input_tokens_total = 0
-                text_input_tokens_total = 0
-                cached_tokens_total = 0
-                allotted_output_tokens_total = 0
-                transcription_ids = []
-                has_usage = False
-                for audio_file_object in audio_files:
-                    result = transcribe_audio_file(
-                        audio_file_object=audio_file_object,
-                        provider=transcribe_provider,
-                        audio_model=transcribe_model,
-                        temperature=TRANSCRIPT_ONLY_TRANSCRIBE_TEMPERATURE,
-                    )
-                    transcript += result["text"] or ""
-                    if result.get("prompt") and transcription_prompt is None:
-                        transcription_prompt = result["prompt"]
-                    if result.get("id"):
-                        transcription_ids.append(result["id"])
-                    allotted_output_tokens_total += (
-                        result.get("allotted_output_tokens") or 0
-                    )
-                    usage = result.get("usage")
-                    if usage:
-                        has_usage = True
-                        input_tokens_total += usage.get("input_tokens") or 0
-                        output_tokens_total += usage.get("output_tokens") or 0
-                        total_tokens_total += usage.get("total_tokens") or 0
-                        audio_input_tokens_total += usage.get("audio_input_tokens") or 0
-                        text_input_tokens_total += usage.get("text_input_tokens") or 0
-                        cached_tokens_total += usage.get("cached_tokens") or 0
-                processing["transcription_time"] = perf_counter() - transcription_start
-                if transcription_prompt:
-                    processing["prompt"] = transcription_prompt
-                if transcription_ids:
-                    processing["transcription_ids"] = transcription_ids
-                if allotted_output_tokens_total:
-                    processing["transcription_allotted_output_tokens"] = allotted_output_tokens_total
-                if has_usage:
-                    processing["completion_input_tokens"] = input_tokens_total
-                    processing["completion_output_tokens"] = output_tokens_total
-                    processing["completion_total_tokens"] = total_tokens_total
-                    processing["completion_audio_input_tokens"] = (
-                        audio_input_tokens_total or None
-                    )
-                    processing["completion_text_input_tokens"] = (
-                        text_input_tokens_total or None
-                    )
-                    processing["completion_cached_tokens"] = (
-                        cached_tokens_total or None
-                    )
-                    form.chat_input_tokens = input_tokens_total
-                    form.chat_output_tokens = output_tokens_total
-
-            form.transcript = transcript
-            processing["ai_response"] = transcript
-            form.meta["processings"] = [
-                *form.meta.get("processings", []),
-                processing,
-            ]
-            form.status = Scribe.Status.COMPLETED
-            form.save()
-            if not is_benchmark:
-                user_quota.calculate_used()
-                facility_quota.calculate_used()
-        except Exception as e:
-            logger.error(
-                f"Transcript-only processing failed at line "
-                f"{e.__traceback__.tb_lineno}: {e}"
-            )
-            processing["error"] = str(e)
-            form.meta["processings"] = [
-                *form.meta.get("processings", []),
-                processing,
-            ]
-            form.status = Scribe.Status.FAILED
-            form.save()
-        return
-
-    # Instantiate the AI client once to avoid premature closure and resource management issues,
-    # especially with the Google GenAI provider. Reuse this client instance throughout the function.
-    try:
-        client = ai_client(chat_provider)
-    except Exception as e:
-        logger.exception(f"Scribe {form.external_id}: failed to initialize AI client ({chat_provider}): {e}")
-        processing["error"] = f"Failed to initialize AI client: {e}"
-        form.meta["processings"] = [
-            *form.meta.get("processings", []),
-            processing,
-        ]
-        form.status = Scribe.Status.FAILED
-        form.save()
-        return
-
+    # Flatten the questionnaire into a positional q0/q1/... schema. Renaming to
+    # opaque keys keeps the schema small and stable for context caching.
     processed_fields = {}
 
-    def process_fields(fields: list, indent: int = 0):
+    def process_fields(fields):
         for fd in fields:
             if "fields" in fd:
-                process_fields(fd["fields"], indent + 1)
+                process_fields(fd["fields"])
             else:
-                schema = fd.get("schema", {})
-                field_id = fd.get("id", "")
-                processed_fields[field_id] = schema
+                processed_fields[fd.get("id", "")] = fd.get("schema", {})
 
-    for qn in form.form_data:
-        process_fields(qn["fields"])
+    for questionnaire in payload["questionnaire_schema"]:
+        process_fields(questionnaire["fields"])
 
-    processed_fields_no_keys = {f"q{i}": v for i, (k, v) in enumerate(processed_fields.items())}
-
+    processed_fields_no_keys = {
+        f"q{i}": v for i, (k, v) in enumerate(processed_fields.items())
+    }
     output_schema = {
         "type": "object",
-        "properties": {
-            **processed_fields_no_keys,
-            "__scribe__transcription": {
-                "type": "string",
-                "description": "The transcription of the audio",
-            }
-        },
-        "required": ["__scribe__transcription"]
+        "properties": processed_fields_no_keys,
+        "required": [],
     }
 
-    initiation_time = perf_counter()
+    client = ai_client()
 
-    if len(form.document_file_ids) > 0 or total_audio_duration > (3 * 60 * 1000):
-        # Asking for the full transcription on longer audio would eat up too many tokens.
-        output_schema["properties"]["__scribe__transcription"]["description"] = f"A short summarized transcription of the {'image' if len(form.document_file_ids) > 0 else 'audio'} content, focusing on key points and insights in English."
+    messages = [_text_part(base_prompt)]
+    if payload.get("text"):
+        messages.append(_text_part(payload["text"]))
+    for document_file_object in resolve_files(session, payload.get("file_ids", [])):
+        messages.append(_file_part(document_file_object, "image"))
+    if payload.get("transcript"):
+        messages.append(_text_part(payload["transcript"]))
 
-    if chat_provider != "google" and len(form.document_file_ids) == 0:
-        # As we are transcribing using whisper, we do not need the transcription field in the output schema
-        del output_schema["properties"]["__scribe__transcription"]
-        output_schema["required"].remove("__scribe__transcription")
+    output_schema_hash = hash_string(json.dumps(output_schema, sort_keys=True))
+    try:
+        cache_list = list(client.caches.list())
+        existing_cache = next(
+            (
+                cache
+                for cache in cache_list
+                if cache.display_name == f"scribe_{output_schema_hash}"
+                and cache.model.split("/")[-1] == model
+            ),
+            None,
+        )
+    except Exception as e:
+        logger.error(f"Error fetching cache: {e}")
+        existing_cache = None
 
-    logger.info(f"=== Processing AI form fill {form.external_id} ===")
-
-    processing["function"] = output_schema
-    processing["prompt"] = base_prompt
-
-    messages = []
-
-    messages.append(
-        chat_message(
-            provider=chat_provider,
-            role="system",
-            text=base_prompt,
+    tools = [
+        types.Tool(
+            function_declarations=[
+                {
+                    "name": "extract_form_fields",
+                    "description": "Process the AI form fill and return the filled form data.",
+                    "parameters": output_schema,
+                }
+            ]
+        )
+    ]
+    tool_config = types.ToolConfig(
+        function_calling_config=types.FunctionCallingConfig(
+            mode=types.FunctionCallingConfigMode.ANY
         )
     )
 
-    if form.text:
-        messages.append(
-            chat_message(
-                provider=chat_provider,
-                role="user",
-                text=form.text,
+    if not existing_cache:
+        logger.info(f"=== Creating new cache for scribe_{output_schema_hash} ===")
+        try:
+            existing_cache = client.caches.create(
+                model=model,
+                config=types.CreateCachedContentConfig(
+                    display_name=f"scribe_{output_schema_hash}",
+                    tools=tools,
+                    tool_config=tool_config,
+                    ttl="86400s",
+                ),
             )
+        except Exception as e:
+            logger.warning(f"Error creating cache: {e}")
+            match = re.search(r"'message': '([^']+)'", str(e))
+            message = match.group(1) if match else None
+            if message and "constraint-is-too-big" in message:
+                raise Exception(
+                    "The form is too large for Scribe. Please try again with a smaller form."
+                )
+            existing_cache = None
+
+    will_use_cache = (
+        existing_cache and existing_cache.usage_metadata.total_token_count > 1024
+    )
+
+    def generate_response(retry=0):
+        ai_resp = client.models.generate_content(
+            model=model,
+            contents=messages,
+            config=types.GenerateContentConfig(
+                temperature=temperature,
+                cached_content=existing_cache.name if will_use_cache else None,
+                tool_config=tool_config if not will_use_cache else None,
+                tools=tools if not will_use_cache else None,
+                thinking_config=types.ThinkingConfig(
+                    thinking_budget=0 if "pro" not in model else 1024,
+                    include_thoughts="pro" in model,
+                )
+                if "2.5" in model
+                else None,
+            ),
+        )
+        # Sometimes gemini creates a malformed function call on its server, which
+        # causes a failure. Nothing we can do about it but retry once. Refer to:
+        # https://discuss.ai.google.dev/t/malformed-function-call-finish-reason-happens-too-frequently-with-vertex-ai/93630
+        if (
+            ai_resp.candidates[0].finish_reason
+            == types.FinishReason.MALFORMED_FUNCTION_CALL
+        ):
+            if retry > 0:
+                raise Exception(
+                    f"AI response was malformed, please retry : {ai_resp.candidates[0].finish_message!s}"
+                )
+            return generate_response(retry + 1)
+        return ai_resp
+
+    ai_response = generate_response()
+
+    if ai_response.candidates[0].finish_reason != types.FinishReason.STOP:
+        raise Exception(
+            f"AI response did not finish successfully: {ai_response.candidates[0].finish_reason!s} : {ai_response.candidates[0].finish_message!s}"
         )
 
+    ai_response_json = next(
+        part.function_call.args
+        for part in ai_response.candidates[0].content.parts
+        if part.function_call
+    )
+
+    # Convert the opaque q0/q1/... keys back to the original field ids, dropping
+    # anything the model left unset.
+    converted_response = {
+        k: ai_response_json.get(f"q{i}")
+        for i, (k, v) in enumerate(processed_fields.items())
+        if ai_response_json.get(f"q{i}") is not None
+    }
+    usage = _spec_usage_from_metadata(ai_response.usage_metadata)
+    return converted_response, usage
+
+
+def call_provider(endpoint, session, payload):
+    """Run one inference. Returns (result_data, token_usage, duration_ms, model_version).
+
+    ``result_data`` is CONTENT ONLY: ``{"text": ...}`` for transcribe, the
+    validated proposals dict for extract. Provider metadata (usage, ids) goes to
+    the log, never into result_data.
+    """
+    model = plugin_settings.SCRIBE_MODEL
+    start = perf_counter()
+    if endpoint == "transcribe":
+        result, usage = _run_transcribe(session, payload, model)
+    elif endpoint == "extract":
+        result, usage = _run_extract(session, payload, model)
+    else:
+        raise ValueError(f"Unknown scribe endpoint: {endpoint!r}")
+    duration_ms = int((perf_counter() - start) * 1000)
+    return result, usage, duration_ms, model
+
+
+def log_meta(payload):
+    """Strip inline bytes: keep only metadata + file references for the log."""
+    meta = {
+        key: payload[key]
+        for key in ("chunk_id", "file_id", "file_ids", "sizes")
+        if key in payload
+    }
+    if payload.get("questionnaire_schema") is not None:
+        meta["schema_hash"] = hash_string(
+            json.dumps(payload["questionnaire_schema"], sort_keys=True)
+        )
+    return meta
+
+
+@shared_task(bind=True)
+def run_inference(self, session_external_id, endpoint, payload):
+    now = timezone.now()
+    lease_cutoff = now - timedelta(seconds=JOB_LEASE_SECONDS)
+
+    # GUARDED CLAIM: atomically flip the pending row to running. .update() does
+    # not fire auto_now, so modified_date is stamped explicitly as the lease.
+    claimed = ScribeRequestLog.objects.filter(
+        job_id=self.request.id, status="pending"
+    ).update(status="running", modified_date=now)
+
+    if not claimed:
+        log = ScribeRequestLog.objects.get(job_id=self.request.id)
+        if log.status == "done":
+            return log.response_payload
+        if log.status == "running" and log.modified_date >= lease_cutoff:
+            # Live redelivery of an in-flight job. Do NOT call the provider.
+            return None
+        # Stale running row: the previous worker is presumed dead. Reclaim it.
+        reclaimed = ScribeRequestLog.objects.filter(
+            job_id=self.request.id,
+            status="running",
+            modified_date__lt=lease_cutoff,
+        ).update(status="running", modified_date=now)
+        if reclaimed != 1:
+            return None
+
+    log = ScribeRequestLog.objects.get(job_id=self.request.id)
+
     try:
-        form.status = Scribe.Status.GENERATING_TRANSCRIPT
-        form.save()
+        # Inside the try: a missing session (or any pre-provider error) must
+        # land the row in "failed", never leave it stuck "running" forever.
+        session = Scribe.objects.get(external_id=session_external_id)
+        result, usage, ms, model = call_provider(endpoint, session, payload)
+        log.status = "done"
+        log.model_version = model
+        log.request_payload = log_meta(payload)
+        log.response_payload = result
+        log.token_usage = usage
+        log.duration_ms = ms
+        log.error = None
+        log.save()
 
-        transcript = ""
-        if not form.transcript:
-            logger.info(f"Audio file objects: {audio_files}")
-
-            for audio_file_object in audio_files:
-
-                if chat_provider == "google":
-                    messages.append(
-                        chat_message(
-                            provider=chat_provider,
-                            role="user",
-                            file_object=audio_file_object,
-                            file_type="audio",
-                        )
-                    )
-
-                else:
-                    logger.info(f"=== Generating transcript for AI form fill {form.external_id} ===")
-                    try:
-                        transcription_result = transcribe_audio_file(
-                            audio_file_object=audio_file_object,
-                            provider=transcribe_provider,
-                            audio_model=transcribe_model,
-                        )
-                        transcription_text = transcription_result["text"]
-                    except Exception as e:
-                        logger.error(f"Error generating transcript: {e}")
-                        processing["error"] = f"Error generating transcript: {e}"
-                        form.meta["processings"] = [
-                            *form.meta.get("processings", []),
-                            processing
-                        ]
-                        form.status = Scribe.Status.FAILED
-                        form.save()
-                        return
-
-                    transcript += transcription_text or ""
-
-                    allotted_output_tokens = transcription_result.get(
-                        "allotted_output_tokens"
-                    )
-                    if allotted_output_tokens is not None:
-                        processing["transcription_allotted_output_tokens"] = (
-                            processing.get("transcription_allotted_output_tokens", 0)
-                            + allotted_output_tokens
-                        )
-
-                    transcription_time = perf_counter() - initiation_time
-                    processing["transcription_time"] = transcription_time
-                    form.save()
-
-                    # Save the transcript to the form
-                    form.transcript = transcript
+        if endpoint == "transcribe":
+            Scribe.objects.filter(external_id=session_external_id).update(
+                transcript=RawSQL(
+                    "transcript || %s::jsonb",
+                    [json.dumps({payload["chunk_id"]: result})],
+                )
+            )
         else:
-            transcript = form.transcript
-
-        document_file_objects = ScribeFile.objects.filter(external_id__in=form.document_file_ids)
-        logger.info(f"=== Document file objects: {document_file_objects} ===")
-
-        for document_file_object in document_file_objects:
-            messages.append(
-                chat_message(
-                    provider=chat_provider,
-                    role="user",
-                    file_object=document_file_object,
-                    file_type="image",
-                )
+            Scribe.objects.filter(external_id=session_external_id).update(
+                ai_response=result
             )
-
-        if transcript != "":
-            messages.append(
-                chat_message(
-                    provider=chat_provider,
-                    role="user",
-                    text=transcript,
-                )
-            )
-
-        logger.info(f"=== Generating AI form fill {form.external_id} ===")
-        form.status = Scribe.Status.GENERATING_AI_RESPONSE
-        form.save()
-
-        completion_start_time = perf_counter()
-
-        if chat_provider == "google":
-
-            output_schema_hash = hash_string(json.dumps(output_schema, sort_keys=True))
-            try:
-                cache_list = list(client.caches.list())
-                existing_cache = next((cache for cache in cache_list if cache.display_name == f"scribe_{output_schema_hash}" and cache.model.split("/")[-1] == chat_model), None)
-            except Exception as e:
-                logger.error(f"Error fetching cache: {e}")
-                existing_cache = None
-
-            tools = [
-                types.Tool(
-                    function_declarations=[{
-                        "name": "process_ai_form_fill",
-                        "description": "Process the AI form fill and return the filled form data.",
-                        "parameters": output_schema,
-                    }]
-                )
-            ]
-
-            tool_config = types.ToolConfig(
-                function_calling_config=types.FunctionCallingConfig(
-                    mode=types.FunctionCallingConfigMode.ANY
-                )
-            )
-
-            if not existing_cache:
-                logger.info(f"=== Creating new cache for scribe_{output_schema_hash} ===")
-                try:
-                    existing_cache = client.caches.create(
-                        model=chat_model,
-                        config=types.CreateCachedContentConfig(
-                            display_name=f"scribe_{output_schema_hash}",
-                            tools=tools,
-                            tool_config=tool_config,
-                            ttl="86400s"
-                        )
-                    )
-                except Exception as e:
-                    logger.warning(f"Error creating cache: {e}")
-                    message = None
-                    match = re.search(r"'message': '([^']+)'", str(e))
-                    if match:
-                        message = match.group(1)
-
-                    if message and "constraint-is-too-big" in message:
-                        raise Exception("The form is too large for Scribe. Please try again with a smaller form.")
-                    existing_cache = None
-
-            will_use_cache = existing_cache and existing_cache.usage_metadata.total_token_count > 1024
-            if will_use_cache:
-                processing["cache_name"] = existing_cache.name
-                logger.info(f"CACHED TOKEN COUNT: {existing_cache.usage_metadata.total_token_count}")
-
-            else:
-                logger.info(f"Cache is not large enough, will not use it for this iteration")
-
-            def generate_response(retry=0):
-                ai_resp = client.models.generate_content(
-                    model=chat_model,
-                    contents=messages,
-                    config=types.GenerateContentConfig(
-                        temperature=temperature,
-                        cached_content=existing_cache.name if will_use_cache else None,
-                        tool_config=tool_config if not will_use_cache else None,
-                        tools=tools if not will_use_cache else None,
-                        thinking_config=types.ThinkingConfig(
-                            thinking_budget=0 if "pro" not in chat_model else 1024,
-                            include_thoughts=True if "pro" in chat_model else False,
-                        ) if "2.5" in chat_model else None
-                    ),
-                )
-
-                # Sometimes gemini creates a malformed function call on it's server, which causes a failure. Nothing we can do about it really.
-                # Refer to : https://discuss.ai.google.dev/t/malformed-function-call-finish-reason-happens-too-frequently-with-vertex-ai/93630
-                if ai_resp.candidates[0].finish_reason == types.FinishReason.MALFORMED_FUNCTION_CALL:
-                    if retry > 0:
-                        raise Exception(f"AI response was malformed, please retry : {str(ai_resp.candidates[0].finish_message)}")
-                    else:
-                        processing["retries"] = retry + 1
-                        return generate_response(retry + 1)
-                return ai_resp
-
-            ai_response = generate_response()
-
-            if ai_response.candidates[0].finish_reason != types.FinishReason.STOP:
-                raise Exception(f"AI response did not finish successfully: {str(ai_response.candidates[0].finish_reason)} : {str(ai_response.candidates[0].finish_message)}")
-
-            thinking = next((part for part in ai_response.candidates[0].content.parts if part.thought), None)
-            processing["thinking"] = thinking.text if thinking else None
-
-            ai_response_json = next(part.function_call.args for part in ai_response.candidates[0].content.parts if part.function_call)
-
-            form.transcript = ai_response_json["__scribe__transcription"]
-
-            processing["completion_id"] = ai_response.response_id
-            processing["completion_input_tokens"] = ai_response.usage_metadata.prompt_token_count
-            processing["completion_audio_input_tokens"] = sum(
-                [detail.token_count for detail in ai_response.usage_metadata.prompt_tokens_details
-                 if detail.modality == types.MediaModality.AUDIO and detail.token_count is not None]
-            )
-            processing["completion_image_input_tokens"] = sum([detail.token_count for detail in ai_response.usage_metadata.prompt_tokens_details if detail.modality == types.MediaModality.IMAGE])
-            processing["completion_text_input_tokens"] = sum([detail.token_count for detail in ai_response.usage_metadata.prompt_tokens_details if detail.modality == types.MediaModality.TEXT])
-            processing["completion_cached_tokens"] = ai_response.usage_metadata.cached_content_token_count
-            processing["completion_cached_audio_tokens"] = sum([detail.token_count for detail in ai_response.usage_metadata.cache_tokens_details if detail.modality == types.MediaModality.AUDIO]) if ai_response.usage_metadata.cache_tokens_details else None
-            processing["completion_cached_image_tokens"] = sum([detail.token_count for detail in ai_response.usage_metadata.cache_tokens_details if detail.modality == types.MediaModality.IMAGE]) if ai_response.usage_metadata.cache_tokens_details else None
-            processing["completion_cached_text_tokens"] = sum([detail.token_count for detail in ai_response.usage_metadata.cache_tokens_details if detail.modality == types.MediaModality.TEXT]) if ai_response.usage_metadata.cache_tokens_details else None
-            processing["completion_output_tokens"] = ai_response.usage_metadata.candidates_token_count
-            processing["completion_thinking_tokens"] = ai_response.usage_metadata.thoughts_token_count
-            processing["completion_total_tokens"] = ai_response.usage_metadata.total_token_count
-            form.chat_input_tokens = ai_response.usage_metadata.prompt_token_count + (ai_response.usage_metadata.cached_content_token_count if ai_response.usage_metadata.cached_content_token_count else 0)
-            form.chat_output_tokens = ai_response.usage_metadata.candidates_token_count
-
-        else:
-            # These models do not support setting a temperature
-            no_temp_models = ["gpt-5", "gpt-5-mini", "gpt-5-nano"]
-
-            ai_response = client.chat.completions.create(
-                model=chat_model,
-                temperature=temperature if chat_model not in no_temp_models else None,
-                messages=messages,
-                response_format={
-                    "type" : "json_schema",
-                    "json_schema" : {
-                        "name" : "process_ai_form_fill",
-                        "schema" : {
-                            **output_schema,
-                            "required" : [key for key, value in output_schema["properties"].items()],
-                            "additionalProperties": False
-                        },
-                        "strict" : True,
-                    },
-                }
-            )
-
-            try:
-                ai_response_json = json.loads(ai_response.choices[0].message.content)
-
-            except Exception as e:
-                raise e
-
-            if not form.transcript and not transcript:
-                form.transcript = ai_response_json["__scribe__transcription"]
-
-            processing["completion_id"] = ai_response.id
-            processing["completion_input_tokens"] = ai_response.usage.prompt_tokens
-            processing["completion_output_tokens"] = ai_response.usage.completion_tokens
-            processing["completion_cached_tokens"] = ai_response.usage.prompt_tokens_details.cached_tokens
-            form.chat_input_tokens = ai_response.usage.prompt_tokens
-            form.chat_output_tokens = ai_response.usage.completion_tokens
-
+        return result
     except Exception as e:
-        # Log the error or handle it as needed
-        logger.error(f"AI form fill processing failed at line {e.__traceback__.tb_lineno}: {e}")
-        processing["error"] = str(e)
-        form.meta["processings"] = [
-            *form.meta.get("processings", []),
-            processing
-        ]
-        form.status = Scribe.Status.FAILED
-        form.save()
-        return
-
-    processing["completion_time"] = perf_counter() - completion_start_time
-
-    # convert the keys back to the original field IDs
-    converted_response = {k: ai_response_json.get(f"q{i}") for i,(k, v) in enumerate(processed_fields.items()) if ai_response_json.get(f"q{i}") is not None}
-    form.ai_response = converted_response
-    processing["ai_response"] = converted_response
-    form.meta["processings"] = [
-        *form.meta.get("processings", []),
-        processing
-    ]
-    form.status = Scribe.Status.COMPLETED
-    form.save()
-
-    # Update the user and facility quotas
-    if not is_benchmark:
-        user_quota.calculate_used()
-        facility_quota.calculate_used()
+        log.status = "failed"
+        log.error = str(e)
+        log.save(update_fields=["status", "error", "modified_date"])
+        raise

@@ -1,22 +1,19 @@
+from django.db.models import Q
+from django_filters import rest_framework as filters
+from django_filters.rest_framework import DjangoFilterBackend
+from rest_framework import filters as rest_framework_filters
 from rest_framework.mixins import (
     CreateModelMixin,
     ListModelMixin,
     RetrieveModelMixin,
     UpdateModelMixin,
 )
+from rest_framework.pagination import LimitOffsetPagination
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.viewsets import GenericViewSet
 
 from care_scribe.models.scribe import Scribe
 from care_scribe.serializers.scribe import ScribeSerializer
-from care_scribe.tasks.scribe import process_ai_form_fill
-
-from django_filters.rest_framework import DjangoFilterBackend
-from rest_framework import filters as rest_framework_filters
-from rest_framework.pagination import LimitOffsetPagination
-from django_filters import rest_framework as filters
-from django.db import transaction
-from django.db.models import Q
 
 
 class ScribeFilter(filters.FilterSet):
@@ -74,12 +71,9 @@ class ScribeViewset(
 
     def get_queryset(self):
         user = self.request.user
-        return self.queryset.filter(requested_by=user).select_related("requested_in_facility", "requested_in_encounter__patient")
+        return self.queryset.filter(requested_by=user).select_related(
+            "requested_in_facility", "requested_in_encounter__patient"
+        )
 
     def perform_create(self, serializer):
         serializer.save(requested_by=self.request.user)
-
-    def perform_update(self, serializer):
-        instance = serializer.save()
-        if instance.status == Scribe.Status.READY:
-            transaction.on_commit(lambda: process_ai_form_fill.delay(instance.external_id))

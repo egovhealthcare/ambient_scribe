@@ -80,3 +80,5 @@ venv.bak/
 
 ### JetBrains
 .idea/
+# hyperclaude workflow artifacts (local only)
+.hyperclaude/

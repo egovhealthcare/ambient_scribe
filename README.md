@@ -3,13 +3,13 @@
 [![Release Status](https://img.shields.io/pypi/v/care_scribe.svg)](https://pypi.python.org/pypi/care_scribe)
 [![Build Status](https://github.com/ohcnetwork/care_scribe/actions/workflows/build.yaml/badge.svg)](https://github.com/ohcnetwork/care_scribe/actions/workflows/build.yaml)
 
-Care Scribe is a plugin for care to add voice auto fill support using external services like OpenAI whisper and Google Speech to Text.
+Care Scribe is a plugin for care to add voice auto fill support using Google Cloud Speech-to-Text and generative AI.
 
 
 ## Features
 
 - Voice auto fill support for care
-- Support for OpenAI whisper and Google Speech to Text
+- Support for Google Cloud Speech-to-Text and generative AI
 
 ## Installation
 
@@ -28,22 +28,19 @@ scribe_plug = Plug(
     package_name="git+https://github.com/ohcnetwork/care_scribe.git",
     version="@master",
     configs={
-        "SCRIBE_API_PROVIDER": "openai",  # or "azure" or "google"
-        "SCRIBE_AUDIO_MODEL_NAME": "",  # model name for speech to text - Not required for Google
-        "SCRIBE_CHAT_MODEL_NAME": "",  # model name for chat completion
-        "SCRIBE_TNC" : "", # Terms and Conditions that will be shown to the user before using the plugin. Supports HTML tags.
+        # Model and polling configuration
+        "SCRIBE_MODEL": "gemini-2.5-flash",  # GenerativeAI model to use
+        "SCRIBE_POLL_MS": "1000",  # Polling interval in milliseconds
+        "SCRIBE_CONTENT_WINDOW_DAYS": "7",  # Content window in days
 
-        # OpenAI Configs
-        "SCRIBE_OPENAI_API_KEY": "my-api-key",
-
-        # Azure OpenAI Configs
-        "SCRIBE_AZURE_API_VERSION": "",
-        "SCRIBE_AZURE_ENDPOINT": "",
-        "SCRIBE_AZURE_API_KEY": "",
-
-        # Google Configs
+        # Google Cloud Configuration
         "SCRIBE_GOOGLE_PROJECT_ID": "my-gcp-project",
         "SCRIBE_GOOGLE_LOCATION": "us-central1",
+        "SCRIBE_GOOGLE_APPLICATION_CREDENTIALS_B64": "",  # Base64-encoded service account key
+        "SCRIBE_TRANSCRIBE_LANGUAGE": "en-US",  # Language for speech-to-text transcription
+
+        # Terms and Conditions
+        "SCRIBE_TNC": "",  # Terms and Conditions that will be shown to the user before using the plugin. Supports HTML tags.
 
     },
 )

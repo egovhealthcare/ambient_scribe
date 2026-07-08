@@ -44,7 +44,7 @@ setup(
     keywords="care_scribe",
     name="care_scribe",
     packages=find_packages(include=["care_scribe", "care_scribe.*"]),
-    test_suite="tests",
+    test_suite="care_scribe.tests",
     tests_require=test_requirements,
     url="https://github.com/ohcnetwork/care_scribe",
     version="0.3.0",

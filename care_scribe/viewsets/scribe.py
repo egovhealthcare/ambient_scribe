@@ -95,6 +95,8 @@ def _get_own_session(user, session_id):
     session = Scribe.objects.filter(external_id=session_id, requested_by=user).first()
     if not session:
         raise NotFound("Session not found.")
+    if session.status != Scribe.Status.ACTIVE:
+        raise ValidationError({"session_id": "Session is not active."})
     return session
 
 
@@ -137,9 +139,13 @@ class TranscribeView(APIView):
         if not chunk_id or not file_id:
             raise ValidationError({"detail": "chunk_id and file_id are required."})
 
-        audio = ScribeFile.objects.filter(session=session, external_id=file_id).first()
+        audio = ScribeFile.objects.filter(
+            session=session, external_id=file_id, upload_completed=True
+        ).first()
         if not audio:
-            raise ValidationError({"file_id": "File does not belong to this session."})
+            raise ValidationError(
+                {"file_id": "File does not belong to this session or upload is not complete."}
+            )
         if not (audio.mime_type or "").startswith("audio/"):
             raise ValidationError({"file_id": "File is not an audio file."})
 
@@ -192,12 +198,14 @@ class ExtractView(APIView):
         found = {
             str(x)
             for x in ScribeFile.objects.filter(
-                session=session, external_id__in=file_ids
+                session=session, external_id__in=file_ids, upload_completed=True
             ).values_list("external_id", flat=True)
         }
         if set(file_ids) - found:
             raise ValidationError(
-                {"evidence": "Referenced file_ids do not belong to this session."}
+                {
+                    "evidence": "Referenced file_ids do not belong to this session or upload is not complete."
+                }
             )
 
         # has_images derives ONLY from stored mime_type, never the client type.

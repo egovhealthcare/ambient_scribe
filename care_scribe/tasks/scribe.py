@@ -490,17 +490,21 @@ def run_inference(self, session_external_id, endpoint, payload):
         log.error = None
         log.save()
 
+        # A session committed/abandoned mid-flight must not be clobbered; the
+        # log row above already recorded the result (audit is unconditional).
         if endpoint == "transcribe":
-            Scribe.objects.filter(external_id=session_external_id).update(
+            Scribe.objects.filter(
+                external_id=session_external_id, status=Scribe.Status.ACTIVE
+            ).update(
                 transcript=RawSQL(
                     "transcript || %s::jsonb",
                     [json.dumps({payload["chunk_id"]: result})],
                 )
             )
         else:
-            Scribe.objects.filter(external_id=session_external_id).update(
-                ai_response=result
-            )
+            Scribe.objects.filter(
+                external_id=session_external_id, status=Scribe.Status.ACTIVE
+            ).update(ai_response=result)
         return result
     except Exception as e:
         log.status = "failed"

@@ -27,6 +27,22 @@ def forwards(apps, schema_editor):
     for scribe in Scribe.objects.all():
         meta = scribe.meta or {}
 
+        # 0022 drops these columns; capture them here so the legacy request
+        # data survives in the AUDIT-tier log (spec Rule 8).
+        request_payload = {"legacy_status": scribe.status}
+        for field in (
+            "form_data",
+            "prompt",
+            "text",
+            "transcript_only",
+            "chat_model",
+            "audio_model",
+            "chat_model_temperature",
+        ):
+            value = getattr(scribe, field, None)
+            if value is not None:
+                request_payload[field] = value
+
         snapshot, created = ScribeRequestLog.objects.get_or_create(
             job_id=f"legacy-{scribe.external_id}",
             defaults={
@@ -34,7 +50,7 @@ def forwards(apps, schema_editor):
                 "endpoint": "transcribe" if scribe.transcript_only else "extract",
                 "status": "done",
                 "model_version": "",
-                "request_payload": {"legacy_status": scribe.status},
+                "request_payload": request_payload,
                 "response_payload": None,
                 "token_usage": {
                     "input_text": scribe.chat_input_tokens or 0,

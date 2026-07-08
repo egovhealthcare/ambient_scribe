@@ -49,6 +49,13 @@ class PluginSettings:  # pragma: no cover
         val = self.defaults[attr]
         try:
             val = self.user_settings[attr]
+            default_type = type(self.defaults[attr])
+            if default_type in (int, float) and not isinstance(val, default_type):
+                try:
+                    val = default_type(val)
+                except (TypeError, ValueError):
+                    # Leave uncastable values as-is; validate() surfaces the problem.
+                    pass
         except KeyError:
             try:
                 val = env(attr, cast=type(val))

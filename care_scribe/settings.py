@@ -86,46 +86,11 @@ class PluginSettings:  # pragma: no cover
                     f'Please set the "{setting}" in the environment or the {PLUGIN_NAME} plugin config.'
                 )
 
-        valid_providers = ("openai", "azure", "google")
-        providers_in_use = set()
+        if not getattr(self, "SCRIBE_POLL_MS") > 0:
+            raise ImproperlyConfigured('"SCRIBE_POLL_MS" must be greater than 0.')
 
-        for setting_name in ("SCRIBE_CHAT_MODEL_NAME", "SCRIBE_TRANSCRIBE_MODEL_NAME"):
-            value = getattr(self, setting_name)
-            if "/" not in value:
-                raise ImproperlyConfigured(
-                    f'Invalid value for "{setting_name}". '
-                    f'Expected format "provider/model-name" '
-                    f'(provider must be one of {valid_providers}).'
-                )
-            provider = value.split("/", 1)[0]
-            if provider not in valid_providers:
-                raise ImproperlyConfigured(
-                    f'Invalid provider "{provider}" in "{setting_name}". '
-                    f'Provider must be one of {valid_providers}.'
-                )
-            providers_in_use.add(provider)
-
-        if "openai" in providers_in_use and not getattr(self, "SCRIBE_OPENAI_API_KEY"):
-            raise ImproperlyConfigured(
-                'The "SCRIBE_OPENAI_API_KEY" setting is required when using OpenAI API. '
-                f'Please set it in the environment or the {PLUGIN_NAME} plugin config.'
-            )
-
-        if "azure" in providers_in_use:
-            for setting in ("SCRIBE_AZURE_API_VERSION", "SCRIBE_AZURE_ENDPOINT", "SCRIBE_AZURE_API_KEY"):
-                if not getattr(self, setting):
-                    raise ImproperlyConfigured(
-                        f'The "{setting}" setting is required when using Azure API. '
-                        f'Please set the "{setting}" in the environment or the {PLUGIN_NAME} plugin config.'
-                    )
-
-        if "google" in providers_in_use:
-            for setting in ("SCRIBE_GOOGLE_PROJECT_ID", "SCRIBE_GOOGLE_LOCATION"):
-                if not getattr(self, setting):
-                    raise ImproperlyConfigured(
-                        f'The "{setting}" setting is required when using Google API. '
-                        f'Please set the "{setting}" in the environment or the {PLUGIN_NAME} plugin config.'
-                    )
+        if not getattr(self, "SCRIBE_CONTENT_WINDOW_DAYS") > 0:
+            raise ImproperlyConfigured('"SCRIBE_CONTENT_WINDOW_DAYS" must be greater than 0.')
 
     def reload(self) -> None:
         """
@@ -138,21 +103,15 @@ class PluginSettings:  # pragma: no cover
             delattr(self, "_user_settings")
 
 
-REQUIRED_SETTINGS = {
-    "SCRIBE_CHAT_MODEL_NAME",
-    "SCRIBE_TRANSCRIBE_MODEL_NAME",
-}
+REQUIRED_SETTINGS = {"SCRIBE_GOOGLE_PROJECT_ID", "SCRIBE_GOOGLE_LOCATION"}
 
 DEFAULTS = {
-    "SCRIBE_OPENAI_API_KEY": "",
-    "SCRIBE_AZURE_API_KEY": "",
-    "SCRIBE_TRANSCRIBE_MODEL_NAME": "openai/whisper-1",
-    "SCRIBE_CHAT_MODEL_NAME": "openai/gpt-4o",
-    "SCRIBE_AZURE_API_VERSION": "",
-    "SCRIBE_AZURE_ENDPOINT": "",
-    "SCRIBE_GOOGLE_PROJECT_ID" : "",
-    "SCRIBE_GOOGLE_LOCATION" : "",
-    "SCRIBE_TRANSCRIBE_LANGUAGE": "", # only works for google. OpenAI can return source language or only translate to English.
+    "SCRIBE_MODEL": "gemini-2.5-flash",
+    "SCRIBE_POLL_MS": 1000,
+    "SCRIBE_CONTENT_WINDOW_DAYS": 7,
+    "SCRIBE_GOOGLE_PROJECT_ID": "",
+    "SCRIBE_GOOGLE_LOCATION": "",
+    "SCRIBE_TRANSCRIBE_LANGUAGE": "",  # source language for transcription, empty auto-detects
     "SCRIBE_GOOGLE_APPLICATION_CREDENTIALS_B64": "",
     "SCRIBE_TNC": "<Please add your terms and conditions here>",
 }

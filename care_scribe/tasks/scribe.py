@@ -7,6 +7,7 @@ import re
 import textwrap
 from time import perf_counter
 from celery import shared_task
+from django.conf import settings
 from openai import OpenAI, AzureOpenAI
 from care_scribe.models.scribe_quota import ScribeQuota
 from care_scribe.models.scribe import Scribe
@@ -21,6 +22,10 @@ from care_scribe.utils import hash_string
 logger = logging.getLogger(__name__)
 
 TRANSCRIPT_ONLY_TRANSCRIBE_TEMPERATURE = 0.1
+
+# Derived, not a setting: guarantees the job lease always outlives the Celery
+# soft time limit, so a long provider call is never falsely reclaimed as stale.
+JOB_LEASE_SECONDS = settings.CELERY_TASK_SOFT_TIME_LIMIT + 300
 
 def _google_credentials():
     b64_credentials = plugin_settings.SCRIBE_GOOGLE_APPLICATION_CREDENTIALS_B64

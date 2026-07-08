@@ -507,3 +507,15 @@ def run_inference(self, session_external_id, endpoint, payload):
         log.error = str(e)
         log.save(update_fields=["status", "error", "modified_date"])
         raise
+
+
+@shared_task
+def purge_content():
+    # CONTENT-tier only: clears transcript/ai_response on old finished sessions.
+    # Never touches ScribeFile rows or ScribeRequestLog payloads — those are
+    # AUDIT-tier, retained by design (Reconciliation #12, spec Rule 8 / §4).
+    now = timezone.now()
+    Scribe.objects.filter(
+        status__in=["committed", "abandoned"],
+        modified_date__lt=now - timedelta(days=plugin_settings.SCRIBE_CONTENT_WINDOW_DAYS),
+    ).update(transcript={}, ai_response={})

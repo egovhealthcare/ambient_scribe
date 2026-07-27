@@ -1,4 +1,4 @@
-from rest_framework.exceptions import NotFound
+from django.http import Http404
 from rest_framework.mixins import CreateModelMixin, RetrieveModelMixin, UpdateModelMixin
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.viewsets import GenericViewSet
@@ -9,9 +9,11 @@ from care_scribe.serializers.scribe_file import (
     ScribeFileUploadCreateSerializer,
     ScribeFileUploadUpdateSerializer,
 )
+from care_scribe.viewsets.base import EMRErrorMixin
 
 
 class FileUploadViewSet(
+    EMRErrorMixin,
     CreateModelMixin,
     RetrieveModelMixin,
     UpdateModelMixin,
@@ -31,7 +33,7 @@ class FileUploadViewSet(
             requested_by=self.request.user,
         ).first()
         if not session:
-            raise NotFound("Session not found.")
+            raise Http404("Session not found.")
         return session
 
     def get_queryset(self):

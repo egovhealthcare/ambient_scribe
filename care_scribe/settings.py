@@ -45,22 +45,28 @@ class PluginSettings:  # pragma: no cover
         if attr not in self.defaults:
             raise AttributeError("Invalid setting: '%s'" % attr)
 
-        # Try to find the setting from user settings, then from environment variables
-        val = self.defaults[attr]
-        try:
-            val = self.user_settings[attr]
-            default_type = type(self.defaults[attr])
-            if default_type in (int, float) and not isinstance(val, default_type):
-                try:
-                    val = default_type(val)
-                except (TypeError, ValueError):
-                    # Leave uncastable values as-is; validate() surfaces the problem.
-                    pass
-        except KeyError:
+        default = self.defaults[attr]
+        default_type = type(default)
+
+        # Resolution order: PLUGIN_CONFIGS -> environment variable -> default.
+        # A missing OR empty/blank PLUGIN_CONFIGS value is treated as "unset" so
+        # a real environment variable can still supply it. The config template
+        # ships keys (e.g. SCRIBE_GOOGLE_APPLICATION_CREDENTIALS_B64) with empty
+        # defaults; without this an empty config value would shadow the env var.
+        val = self.user_settings.get(attr, None)
+        if val is None or val == "":
             try:
-                val = env(attr, cast=type(val))
+                val = env(attr, cast=default_type)
             except environ.ImproperlyConfigured:
-                # Fall back to defaults
+                # Not in the environment either — fall back to the default.
+                val = default
+
+        # Coerce numeric values (config strings, env strings) to the default type.
+        if default_type in (int, float) and not isinstance(val, default_type):
+            try:
+                val = default_type(val)
+            except (TypeError, ValueError):
+                # Leave uncastable values as-is; validate() surfaces the problem.
                 pass
 
         # Coerce import strings into classes
@@ -96,9 +102,6 @@ class PluginSettings:  # pragma: no cover
         if not getattr(self, "SCRIBE_POLL_MS") > 0:
             raise ImproperlyConfigured('"SCRIBE_POLL_MS" must be greater than 0.')
 
-        if not getattr(self, "SCRIBE_CONTENT_WINDOW_DAYS") > 0:
-            raise ImproperlyConfigured('"SCRIBE_CONTENT_WINDOW_DAYS" must be greater than 0.')
-
     def reload(self) -> None:
         """
         Deletes the cached attributes so they will be recomputed next time they are accessed.
@@ -115,12 +118,22 @@ REQUIRED_SETTINGS = {"SCRIBE_GOOGLE_PROJECT_ID", "SCRIBE_GOOGLE_LOCATION"}
 DEFAULTS = {
     "SCRIBE_MODEL": "gemini-2.5-flash",
     "SCRIBE_POLL_MS": 1000,
-    "SCRIBE_CONTENT_WINDOW_DAYS": 7,
     "SCRIBE_GOOGLE_PROJECT_ID": "",
     "SCRIBE_GOOGLE_LOCATION": "",
     "SCRIBE_TRANSCRIBE_LANGUAGE": "",  # source language for transcription, empty auto-detects
     "SCRIBE_GOOGLE_APPLICATION_CREDENTIALS_B64": "",
     "SCRIBE_TNC": "<Please add your terms and conditions here>",
+    # Per-questionnaire extraction prompts, keyed by questionnaire slug:
+    #   {"observation-form": "You are a clinical scribe. ..."}
+    # Accepts a dict, or a JSON string when supplied via the environment. The
+    # client sends only the SLUG — the prompt text is resolved here, server-side,
+    # because a client-supplied prompt is a prompt-injection vector straight into
+    # a clinical form.
+    "SCRIBE_EXTRACT_PROMPT_OVERRIDES": "{}",
+    # Terminology re-rank (spec V1). When lexical matching cannot confidently pick
+    # a valueset candidate, ask the model. Disabled => ambiguous terms are simply
+    # left uncoded, which is the safe failure either way.
+    "SCRIBE_RESOLVE_ENABLED": True,
 }
 
 plugin_settings = PluginSettings(

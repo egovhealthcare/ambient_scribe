@@ -1,7 +1,6 @@
 import base64
 import json
 import logging
-import re
 import textwrap
 from datetime import datetime, timedelta
 from time import perf_counter
@@ -24,26 +23,59 @@ logger = logging.getLogger(__name__)
 
 TRANSCRIPT_ONLY_TRANSCRIBE_TEMPERATURE = 0.1
 
+# Extract tuning. Temperature stays low but non-zero: at exactly 0 the 2.5 Flash
+# structured-output path is prone to degenerate token repetition.
+EXTRACT_TEMPERATURE = 0.1
+# Thinking tokens are billed against max_output_tokens, so this must leave headroom
+# for a large form's JSON on top of any thinking budget.
+EXTRACT_MAX_OUTPUT_TOKENS = 16384
+# Measured on the observation form (4 trials/arm, same transcript): a 512-token
+# budget scored no better than none (26/30 vs 27/30 recall, zero false fills either
+# way), so flash stays at 0 — literal, cheaper, faster. Pro keeps a real budget.
+EXTRACT_THINKING_BUDGET = 0
+EXTRACT_THINKING_BUDGET_PRO = 1024
+
 # Derived, not a setting: guarantees the job lease always outlives the Celery
 # soft time limit, so a long provider call is never falsely reclaimed as stale.
 JOB_LEASE_SECONDS = settings.CELERY_TASK_SOFT_TIME_LIMIT + 300
 
 DEFAULT_EXTRACT_PROMPT = textwrap.dedent(
     """
-    You will receive a patient's encounter in the form of text, audio, or image. Your task is to extract all relevant data and populate the specified form fields accordingly. Follow the instructions and rules meticulously to ensure accuracy and compliance.
+    You are a clinical scribe. You will receive a patient encounter as text, audio, or
+    image, and a form whose fields are described in the output schema. Fill every field
+    the encounter supports, and only those.
 
-    Instructions:
-    1. Analyze the encounter content thoroughly to identify and extract valid data.
-    2. Use readable terms for coded entries (e.g., convert “A32Q Brain Hemorrhage” to “Brain Hemorrhage”).
-    3. If the encounter contains non-English content, translate it to English before processing.
-    4. If the audio or image contains no relevant data, return an empty string for the transcription field, and do not assume any context or information.
-    5. You do not have to fill all fields. Only fill the fields that are relevant to the encounter. Let the rest have a null value.
+    Every field's `description` names the form field it belongs to. Read it before you
+    write a value: it tells you what that specific field is for.
 
-    Notes Handling:
-    - Populate the `note` field only if there is additional context that cannot be captured in the `value`.
-    - For example, if the encounter states, “Patient's SPO2 is 20%, but had spiked to 50% an hour ago,” then you should fill `value: 20%` and `note: Spiked to 50% an hour ago`.
-    - If the encounter simply states, “Patient's SPO2 is 20%,” set note as null.
-    - If additional context does not exist beyond the value, set `note` field to null.
+    Rules:
+    1. FILL WHAT IS SUPPORTED. If the encounter addresses a field, fill that field. A
+       field the encounter clearly speaks to, left empty, is a miss.
+    2. OMIT WHAT IS NOT. If the encounter does not address a field, leave it out
+       entirely. An empty string, a placeholder, or a guessed value is an error.
+    3. DO NOT INVENT. Record only what is explicitly stated. Never add a diagnosis,
+       medication, dose, finding, or negation that was not spoken.
+    4. ONE FIELD, ONE SUBJECT. Write into a field only the phrases about that field's own
+       subject, not the surrounding narrative. NEVER copy the whole transcript, or a long
+       run of unrelated sentences, into a field. A field is a slot for its own topic, not
+       a place to put the encounter.
+    5. OVERLAP BETWEEN FIELDS IS EXPECTED, NOT AN ERROR. A fact that belongs in two
+       fields must be written into BOTH. A free-text field is never redundant just
+       because a structured list also covers it: where a form has a "Diagnosis Notes"
+       text field beside a structured "Diagnosis" list, fill both — the notes field in
+       prose, the list as entries. Never skip a field on the grounds that you already
+       recorded the information elsewhere.
+    6. For a field with a fixed set of options, pick the option the encounter best
+       supports, including by clear clinical implication (a patient admitted for
+       medicines with no operation planned is medical management). Omit the field only
+       when the encounter supports no option at all.
+    7. If the encounter contains no usable clinical content — silence, noise, filler, or
+       an unintelligible recording — return an empty object. Do not invent content to
+       fill the form.
+    8. Use readable clinical terms for coded entries (e.g. "A32Q Brain Hemorrhage" ->
+       "Brain Hemorrhage"). Prefer the standard clinical name over colloquial phrasing
+       (e.g. "sugar problem" -> "Diabetes mellitus").
+    9. If the encounter is not in English, translate it to English before extracting.
 
     Current Date and Time: {current_date_time}
 """
@@ -180,6 +212,20 @@ def _google_llm_transcribe(audio_file_object, model_name, temperature=0):
 
     _, audio_data = audio_file_object.files_manager.file_contents(audio_file_object)
 
+    # Short clips cut at a VAD boundary are frequently silence, breath, or room
+    # noise. Left to itself the model narrates plausible filler ("I'm going to tell
+    # you a story...") rather than admitting there was nothing to hear, so the
+    # no-speech escape hatch is stated as the primary rule, not an afterthought.
+    no_speech_rule = (
+        "- TRANSCRIBE ONLY WHAT YOU ACTUALLY HEAR. Never guess, never continue a "
+        "sentence, and never invent plausible speech to fill a gap.\n"
+        "- This clip may well contain NO speech at all — it may be silence, breathing, "
+        "a cough, typing, or background noise. That is a normal and expected outcome.\n"
+        "- If there is no intelligible speech, output the reason with a \"|>\" prefix "
+        "and nothing else (e.g. '|> No speech detected', '|> Audio is unintelligible', "
+        "'|> Background noise only'). Never output invented words in this case.\n"
+        "- Do NOT add explanations, labels, preambles, quotes, or markdown."
+    )
     client = ai_client()
     if target_language:
         prompt = (
@@ -190,8 +236,7 @@ def _google_llm_transcribe(audio_file_object, model_name, temperature=0):
             f"- Output ONLY the final transcript in '{target_language}'.\n"
             "- Do NOT include the original-language transcription.\n"
             "- Do NOT include both languages or any side-by-side text.\n"
-            "- Do NOT add explanations, labels, preambles, quotes, or markdown.\n"
-            "- If the audio is empty or unintelligible, or contains no speech, instead of outputting a blank string, output the reason why you could not transcribe the audio with a prefix \"|>\" (e.g., '|> Audio is empty', '|> Audio is unintelligible', '|> No speech detected')."
+            f"{no_speech_rule}"
         )
     else:
         prompt = (
@@ -199,8 +244,7 @@ def _google_llm_transcribe(audio_file_object, model_name, temperature=0):
             "audio in the original spoken language. Do not translate.\n"
             "Strict output rules:\n"
             "- Output ONLY the transcript text.\n"
-            "- Do NOT add explanations, labels, preambles, quotes, or markdown.\n"
-            "- If the audio is empty or unintelligible, or contains no speech, instead of outputting a blank string, output the reason why you could not transcribe the audio with a prefix \"|>\" (e.g., '|> Audio is empty', '|> Audio is unintelligible', '|> No speech detected')."
+            f"{no_speech_rule}"
         )
 
     # Cap output length as a hard safety net against runaway token-repetition
@@ -262,13 +306,15 @@ def _run_transcribe(session, payload, model):
 
 
 def _run_extract(session, payload, model):
-    temperature = payload.get("temperature") or 0
+    temperature = payload.get("temperature") or EXTRACT_TEMPERATURE
 
     base_prompt = payload.get("prompt") or DEFAULT_EXTRACT_PROMPT
     base_prompt = base_prompt.replace("{current_date_time}", datetime.now().isoformat())
 
-    # Flatten the questionnaire into a positional q0/q1/... schema. Renaming to
-    # opaque keys keeps the schema small and stable for context caching.
+    # Flatten the questionnaire into the schema Gemini sees. The field ids stay as
+    # sent (readable snake_case, derived from the question text): the property name is
+    # re-read on every emission and is the model's strongest cue for which field it is
+    # filling. Opaque q0/q1 keys measurably bleed values into the wrong slots.
     processed_fields = {}
 
     def process_fields(fields):
@@ -281,12 +327,9 @@ def _run_extract(session, payload, model):
     for questionnaire in payload["questionnaire_schema"]:
         process_fields(questionnaire["fields"])
 
-    processed_fields_no_keys = {
-        f"q{i}": v for i, (k, v) in enumerate(processed_fields.items())
-    }
     output_schema = {
         "type": "object",
-        "properties": processed_fields_no_keys,
+        "properties": processed_fields,
         "required": [],
     }
 
@@ -300,126 +343,183 @@ def _run_extract(session, payload, model):
     if payload.get("transcript"):
         messages.append(_text_part(payload["transcript"]))
 
-    output_schema_hash = hash_string(json.dumps(output_schema, sort_keys=True))
-    try:
-        cache_list = list(client.caches.list())
-        existing_cache = next(
-            (
-                cache
-                for cache in cache_list
-                if cache.display_name == f"scribe_{output_schema_hash}"
-                and cache.model.split("/")[-1] == model
-            ),
-            None,
-        )
-    except Exception as e:
-        logger.error(f"Error fetching cache: {e}")
-        existing_cache = None
-
-    tools = [
-        types.Tool(
-            function_declarations=[
-                {
-                    "name": "extract_form_fields",
-                    "description": "Process the AI form fill and return the filled form data.",
-                    "parameters": output_schema,
-                }
-            ]
-        )
-    ]
-    tool_config = types.ToolConfig(
-        function_calling_config=types.FunctionCallingConfig(
-            mode=types.FunctionCallingConfigMode.ANY
-        )
-    )
-
-    if not existing_cache:
-        logger.info(f"=== Creating new cache for scribe_{output_schema_hash} ===")
-        try:
-            existing_cache = client.caches.create(
-                model=model,
-                config=types.CreateCachedContentConfig(
-                    display_name=f"scribe_{output_schema_hash}",
-                    tools=tools,
-                    tool_config=tool_config,
-                    ttl="86400s",
+    ai_response = client.models.generate_content(
+        model=model,
+        contents=messages,
+        config=types.GenerateContentConfig(
+            temperature=temperature,
+            response_mime_type="application/json",
+            response_schema=output_schema,
+            # Thinking tokens count against max_output_tokens; a large form plus a
+            # thinking budget will truncate the JSON without headroom.
+            max_output_tokens=EXTRACT_MAX_OUTPUT_TOKENS,
+            thinking_config=types.ThinkingConfig(
+                thinking_budget=(
+                    EXTRACT_THINKING_BUDGET_PRO
+                    if "pro" in model
+                    else EXTRACT_THINKING_BUDGET
                 ),
+                include_thoughts="pro" in model,
             )
-        except Exception as e:
-            logger.warning(f"Error creating cache: {e}")
-            match = re.search(r"'message': '([^']+)'", str(e))
-            message = match.group(1) if match else None
-            if message and "constraint-is-too-big" in message:
-                raise Exception(
-                    "The form is too large for Scribe. Please try again with a smaller form."
-                )
-            existing_cache = None
-
-    will_use_cache = (
-        existing_cache and existing_cache.usage_metadata.total_token_count > 1024
+            if "2.5" in model
+            else None,
+        ),
     )
-
-    def generate_response(retry=0):
-        ai_resp = client.models.generate_content(
-            model=model,
-            contents=messages,
-            config=types.GenerateContentConfig(
-                temperature=temperature,
-                cached_content=existing_cache.name if will_use_cache else None,
-                tool_config=tool_config if not will_use_cache else None,
-                tools=tools if not will_use_cache else None,
-                thinking_config=types.ThinkingConfig(
-                    thinking_budget=0 if "pro" not in model else 1024,
-                    include_thoughts="pro" in model,
-                )
-                if "2.5" in model
-                else None,
-            ),
-        )
-        # Sometimes gemini creates a malformed function call on its server, which
-        # causes a failure. Nothing we can do about it but retry once. Refer to:
-        # https://discuss.ai.google.dev/t/malformed-function-call-finish-reason-happens-too-frequently-with-vertex-ai/93630
-        if (
-            ai_resp.candidates[0].finish_reason
-            == types.FinishReason.MALFORMED_FUNCTION_CALL
-        ):
-            if retry > 0:
-                raise Exception(
-                    f"AI response was malformed, please retry : {ai_resp.candidates[0].finish_message!s}"
-                )
-            return generate_response(retry + 1)
-        return ai_resp
-
-    ai_response = generate_response()
 
     if ai_response.candidates[0].finish_reason != types.FinishReason.STOP:
         raise Exception(
             f"AI response did not finish successfully: {ai_response.candidates[0].finish_reason!s} : {ai_response.candidates[0].finish_message!s}"
         )
 
-    ai_response_json = next(
-        part.function_call.args
-        for part in ai_response.candidates[0].content.parts
-        if part.function_call
-    )
+    ai_response_json = json.loads(ai_response.text)
 
-    # Convert the opaque q0/q1/... keys back to the original field ids, dropping
-    # anything the model left unset.
+    # Keys come back as the field ids we sent. Drop anything the model left unset.
     converted_response = {
-        k: ai_response_json.get(f"q{i}")
-        for i, (k, v) in enumerate(processed_fields.items())
-        if ai_response_json.get(f"q{i}") is not None
+        k: v for k, v in ai_response_json.items() if k in processed_fields and v is not None
     }
     usage = _spec_usage_from_metadata(ai_response.usage_metadata)
     return converted_response, usage
+
+
+RESOLVE_PROMPT = textwrap.dedent(
+    """
+    You are a clinical terminology coder. For each item you are given a term a
+    clinician actually said, the sentence it came from, and a list of candidate
+    concepts from a controlled valueset.
+
+    For each item, choose the candidate that means THE SAME THING as the spoken
+    term, and return its index (0-based) in that item's candidate list.
+
+    Rules:
+    - Choose a candidate ONLY if it means the same concept. A candidate that adds
+      a qualifier the clinician did not say is a DIFFERENT concept, not a better
+      one: for "fever", "Q fever" is wrong; for "cough", "Smokers' cough" is
+      wrong; for "headache", "Headache following lumbar puncture" is wrong.
+    - A candidate that is merely more specific about form or strength IS
+      acceptable for medicines and substances ("Paracetamol" -> "Paracetamol 500
+      mg oral tablet"), because a product is always more specific than its name.
+    - If no candidate means the same thing, return null for that item. Returning
+      null is CORRECT and expected. A wrong code in a patient's chart is far
+      worse than an uncoded entry a clinician can fill in themselves.
+    - Use the sentence for context (it may disambiguate laterality, site, or
+      severity), but never let it justify a concept the term does not name.
+    """
+)
+
+
+def _run_resolve(session, payload, model):
+    """Pick the candidate that matches each spoken term, or none (spec V1).
+
+    One call for every ambiguous term in a fill. Answers are indices into each
+    item's candidate list, which is far cheaper and far less error-prone than
+    making the model reproduce a code or a display string verbatim.
+    """
+    items = payload.get("items") or []
+
+    lines = []
+    for i, item in enumerate(items):
+        options = "\n".join(
+            f"    [{j}] {c}" for j, c in enumerate(item.get("candidates", []))
+        )
+        lines.append(
+            f'Item {i}\n  term: "{item.get("term")}"\n'
+            f'  said in: "{item.get("context") or "(no context)"}"\n'
+            f"  candidates:\n{options}"
+        )
+
+    output_schema = {
+        "type": "object",
+        "properties": {
+            "selections": {
+                "type": "array",
+                "description": (
+                    "One entry per item, in order. `index` is the 0-based index of "
+                    "the matching candidate, or null if none of them means the same "
+                    "thing as the spoken term."
+                ),
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "item": {"type": "integer", "description": "The item number"},
+                        "index": {
+                            "type": "integer",
+                            "description": "0-based candidate index, or omit for no match",
+                            "nullable": True,
+                        },
+                    },
+                },
+            }
+        },
+        "required": ["selections"],
+    }
+
+    client = ai_client()
+    response = client.models.generate_content(
+        model=model,
+        contents=[_text_part(RESOLVE_PROMPT), _text_part("\n\n".join(lines))],
+        config=types.GenerateContentConfig(
+            temperature=EXTRACT_TEMPERATURE,
+            response_mime_type="application/json",
+            response_schema=output_schema,
+            max_output_tokens=EXTRACT_MAX_OUTPUT_TOKENS,
+            thinking_config=types.ThinkingConfig(
+                thinking_budget=(
+                    EXTRACT_THINKING_BUDGET_PRO
+                    if "pro" in model
+                    else EXTRACT_THINKING_BUDGET
+                ),
+                include_thoughts="pro" in model,
+            )
+            if "2.5" in model
+            else None,
+        ),
+    )
+
+    if response.candidates[0].finish_reason != types.FinishReason.STOP:
+        raise Exception(
+            f"AI response did not finish successfully: {response.candidates[0].finish_reason!s}"
+        )
+
+    parsed = json.loads(response.text) or {}
+
+    # Normalize to one selection per input item, positionally. An out-of-range or
+    # missing index resolves to None, never to a neighbouring candidate.
+    chosen = [None] * len(items)
+    for sel in parsed.get("selections") or []:
+        if not isinstance(sel, dict):
+            continue
+        item_no = sel.get("item")
+        index = sel.get("index")
+        if not isinstance(item_no, int) or not (0 <= item_no < len(items)):
+            continue
+        candidates = items[item_no].get("candidates", [])
+        if isinstance(index, int) and 0 <= index < len(candidates):
+            chosen[item_no] = index
+
+    # V2: the audit trail a compliance reviewer will ask for — term, the
+    # candidates we offered, and which one was selected — lands in the log row.
+    result = {
+        "selections": [
+            {
+                "term": items[i].get("term"),
+                "index": chosen[i],
+                "display": (
+                    items[i]["candidates"][chosen[i]] if chosen[i] is not None else None
+                ),
+                "candidates": items[i].get("candidates", []),
+            }
+            for i in range(len(items))
+        ]
+    }
+    return result, _spec_usage_from_metadata(response.usage_metadata)
 
 
 def call_provider(endpoint, session, payload):
     """Run one inference. Returns (result_data, token_usage, duration_ms, model_version).
 
     ``result_data`` is CONTENT ONLY: ``{"text": ...}`` for transcribe, the
-    validated proposals dict for extract. Provider metadata (usage, ids) goes to
-    the log, never into result_data.
+    validated proposals dict for extract, the selections for resolve. Provider
+    metadata (usage, ids) goes to the log, never into result_data.
     """
     model = plugin_settings.SCRIBE_MODEL
     start = perf_counter()
@@ -427,6 +527,8 @@ def call_provider(endpoint, session, payload):
         result, usage = _run_transcribe(session, payload, model)
     elif endpoint == "extract":
         result, usage = _run_extract(session, payload, model)
+    elif endpoint == "resolve":
+        result, usage = _run_resolve(session, payload, model)
     else:
         raise ValueError(f"Unknown scribe endpoint: {endpoint!r}")
     duration_ms = int((perf_counter() - start) * 1000)
@@ -447,7 +549,14 @@ def log_meta(payload):
     return meta
 
 
-@shared_task(bind=True)
+# acks_late + reject_on_worker_lost: the broker keeps the message until the task
+# actually finishes, and requeues it if the worker is lost mid-flight (OOM, deploy
+# SIGKILL, eviction). Without this a killed worker's job is silently dropped and its
+# ScribeRequestLog row is stuck "running" forever — the client would poll it with no
+# result and nothing to re-run it. The guarded claim below keeps this at-least-once
+# delivery from double-calling the provider. reap_stale_jobs is the backstop for the
+# rare case where no redelivery ever arrives (crash before dispatch, dropped message).
+@shared_task(bind=True, acks_late=True, reject_on_worker_lost=True)
 def run_inference(self, session_external_id, endpoint, payload):
     now = timezone.now()
     lease_cutoff = now - timedelta(seconds=JOB_LEASE_SECONDS)
@@ -461,17 +570,34 @@ def run_inference(self, session_external_id, endpoint, payload):
     if not claimed:
         log = ScribeRequestLog.objects.get(job_id=self.request.id)
         if log.status == "done":
+            # Redelivery of an already-finished job (worker died after writing the
+            # result but before acking). Return the cached result; never re-call.
             return log.response_payload
-        if log.status == "running" and log.modified_date >= lease_cutoff:
-            # Live redelivery of an in-flight job. Do NOT call the provider.
+        if log.status != "running":
+            # "failed" is terminal; "pending" can't reach here (the claim just tried
+            # it). Either way there is nothing to run.
             return None
-        # Stale running row: the previous worker is presumed dead. Reclaim it.
-        reclaimed = ScribeRequestLog.objects.filter(
+
+        # The row is "running" and we did not claim it. Take it over only if its
+        # holder is gone: this delivery is a redelivery (acks_late requeue after a
+        # lost worker), or the lease has expired. A fresh, non-redelivered duplicate
+        # means another worker is genuinely running it right now — leave it alone.
+        redelivered = bool((self.request.delivery_info or {}).get("redelivered"))
+        if not (redelivered or log.modified_date < lease_cutoff):
+            return None
+
+        # Optimistic take-over, guarded on the modified_date we just read so two
+        # simultaneous redeliveries cannot both proceed.
+        # ponytail: at-least-once — if the prior worker died in the narrow window
+        # after the provider returned but before it wrote "done", this re-calls the
+        # provider (double bill). Vertex has no idempotency key; the window is small
+        # and the alternative (exactly-once) is not achievable client-side.
+        took_over = ScribeRequestLog.objects.filter(
             job_id=self.request.id,
             status="running",
-            modified_date__lt=lease_cutoff,
-        ).update(status="running", modified_date=now)
-        if reclaimed != 1:
+            modified_date=log.modified_date,
+        ).update(modified_date=now)
+        if took_over != 1:
             return None
 
     log = ScribeRequestLog.objects.get(job_id=self.request.id)
@@ -501,10 +627,13 @@ def run_inference(self, session_external_id, endpoint, payload):
                     [json.dumps({payload["chunk_id"]: result})],
                 )
             )
-        else:
+        elif endpoint == "extract":
             Scribe.objects.filter(
                 external_id=session_external_id, status=Scribe.Status.ACTIVE
             ).update(ai_response=result)
+        # `resolve` is a lookup, not session content: it must NOT be written to
+        # ai_response or it would clobber the extract's proposals. Its audit trail
+        # is the log row above.
         return result
     except Exception as e:
         log.status = "failed"
@@ -514,12 +643,25 @@ def run_inference(self, session_external_id, endpoint, payload):
 
 
 @shared_task
-def purge_content():
-    # CONTENT-tier only: clears transcript/ai_response on old finished sessions.
-    # Never touches ScribeFile rows or ScribeRequestLog payloads — those are
-    # AUDIT-tier, retained by design (Reconciliation #12, spec Rule 8 / §4).
-    now = timezone.now()
-    Scribe.objects.filter(
-        status__in=["committed", "abandoned"],
-        modified_date__lt=now - timedelta(days=plugin_settings.SCRIBE_CONTENT_WINDOW_DAYS),
-    ).update(transcript={}, ai_response={})
+def reap_stale_jobs():
+    """Fail jobs whose worker died without ever leaving a terminal result.
+
+    acks_late redelivery (see run_inference) recovers a lost worker's job in
+    seconds in the normal case. This is the backstop for the cases redelivery
+    cannot cover: a crash between the enqueue transaction's COMMIT and its
+    on_commit dispatch (the task was never sent), or a broker that dropped the
+    redelivery. Such a row sits "pending"/"running" forever and the client polls
+    it forever.
+
+    The cutoff is the full lease, which by construction outlives the Celery soft
+    time limit — so this never fails a job that is legitimately still running.
+    Idempotent: a single indexed UPDATE, safe to run on any interval.
+    """
+    cutoff = timezone.now() - timedelta(seconds=JOB_LEASE_SECONDS)
+    reaped = ScribeRequestLog.objects.filter(
+        status__in=["pending", "running"],
+        modified_date__lt=cutoff,
+    ).update(status="failed", error="reaped: stale job past lease")
+    if reaped:
+        logger.warning("reap_stale_jobs: failed %s stale scribe job(s)", reaped)
+    return reaped

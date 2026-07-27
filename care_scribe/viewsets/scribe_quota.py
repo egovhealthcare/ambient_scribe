@@ -1,27 +1,29 @@
+from django.utils import timezone
+from django_filters import rest_framework as filters
+from django_filters.rest_framework import DjangoFilterBackend
+from rest_framework import filters as rest_framework_filters
+from rest_framework.decorators import action
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.mixins import (
     CreateModelMixin,
+    DestroyModelMixin,
     ListModelMixin,
     RetrieveModelMixin,
     UpdateModelMixin,
-    DestroyModelMixin
 )
+from rest_framework.pagination import LimitOffsetPagination
 from rest_framework.permissions import IsAdminUser, IsAuthenticated
+from rest_framework.response import Response
 from rest_framework.viewsets import GenericViewSet
 
+from care.emr.models.organization import FacilityOrganizationUser
+from care.facility.models.facility import Facility
 from care_scribe.models.scribe_quota import ScribeQuota
 from care_scribe.serializers.scribe_quota import ScribeQuotaSerializer
-
-from django_filters.rest_framework import DjangoFilterBackend
-from rest_framework import filters as rest_framework_filters
-from rest_framework.pagination import LimitOffsetPagination
-from rest_framework.decorators import action
-from rest_framework.response import Response
-from django_filters import rest_framework as filters
 from care_scribe.settings import plugin_settings
 from care_scribe.utils import hash_string
-from care.facility.models.facility import Facility
-from care.emr.models.organization import FacilityOrganizationUser
-from django.utils import timezone
+from care_scribe.viewsets.base import EMRErrorMixin
+
 
 class ScribeQuotaFilter(filters.FilterSet):
 
@@ -39,6 +41,7 @@ class ScribeQuotaFilter(filters.FilterSet):
 
 
 class ScribeQuotaViewSet(
+    EMRErrorMixin,
     ListModelMixin,
     RetrieveModelMixin,
     CreateModelMixin,
@@ -80,7 +83,7 @@ class ScribeQuotaViewSet(
         facility_id = request.query_params.get("facility_id", None)
 
         if not facility_id:
-            return Response({"detail": "Facility ID is required."}, status=400)
+            raise ValidationError("Facility ID is required.")
 
         tnc = plugin_settings.SCRIBE_TNC
         tnc_hash = hash_string(tnc)
@@ -109,7 +112,7 @@ class ScribeQuotaViewSet(
         facility_id = request.data.get("facility_id", None)
 
         if not facility_id:
-            return Response({"detail": "Facility ID is required."}, status=400)
+            raise ValidationError("Facility ID is required.")
 
         tnc = plugin_settings.SCRIBE_TNC
         tnc_hash = hash_string(tnc)
@@ -122,14 +125,14 @@ class ScribeQuotaViewSet(
         if not user_quota:
             facility = Facility.objects.filter(external_id=facility_id).first()
             if not facility:
-                return Response({"detail": "Facility does not exist."}, status=400)
+                raise ValidationError("Facility does not exist.")
 
             if not FacilityOrganizationUser.objects.filter(user=user, organization__facility=facility).exists():
-                return Response({"detail": "User does not belong to the facility."}, status=403)
+                raise PermissionDenied("User does not belong to the facility.")
 
             facility_quota = ScribeQuota.objects.filter(facility=facility, user=None).first()
             if not facility_quota:
-                return Response({"detail": "Facility does not have a quota."}, status=400)
+                raise ValidationError("Facility does not have a quota.")
 
             user_quota = ScribeQuota.objects.create(
                 user=user,

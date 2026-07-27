@@ -7,9 +7,9 @@ from django.core.exceptions import ValidationError
 User = get_user_model()
 
 class ScribeQuota(BaseModel):
-    created_by = models.ForeignKey(User, on_delete=models.CASCADE, related_name="created_scribe_quota", null=True, blank=True)
-    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="scribe_quota", null=True, blank=True)
-    facility = models.ForeignKey(Facility, on_delete=models.CASCADE, related_name="scribe_quota", null=True, blank=True)
+    created_by = models.ForeignKey(User, on_delete=models.CASCADE, related_name="created_ambient_scribe_quota", null=True, blank=True)
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="ambient_scribe_quota", null=True, blank=True)
+    facility = models.ForeignKey(Facility, on_delete=models.CASCADE, related_name="ambient_scribe_quota", null=True, blank=True)
     tokens = models.IntegerField(default=0, help_text="Total tokens available for the facility monthly")
     tokens_per_user = models.IntegerField(default=0, help_text="Tokens available per user in the facility")
     allow_ocr = models.BooleanField(default=False, help_text="Whether the user/facility is allowed to use OCR features")

@@ -31,6 +31,7 @@ class ScribeFile(BaseModel):
         on_delete=models.SET_NULL,
         null=True,
         blank=True,
+        related_name="ambient_scribe_files",
     )
 
     meta = models.JSONField(default=dict)

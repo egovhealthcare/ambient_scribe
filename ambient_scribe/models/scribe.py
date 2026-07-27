@@ -24,12 +24,18 @@ class Scribe(BaseModel):
         COMMITTED = "committed"
         ABANDONED = "abandoned"
 
-    requested_by = models.ForeignKey(User, null=True, on_delete=models.SET_NULL)
+    # Explicit related_names: this plugin is designed to run alongside the
+    # legacy care_scribe app during migration. Both declare a model named
+    # Scribe, so the default reverse accessors (User.scribe_set etc.) collide
+    # on the shared core models — see fields.E304.
+    requested_by = models.ForeignKey(
+        User, null=True, on_delete=models.SET_NULL, related_name="ambient_scribes"
+    )
     requested_in_facility = models.ForeignKey(
-        Facility, null=True, on_delete=models.SET_NULL
+        Facility, null=True, on_delete=models.SET_NULL, related_name="ambient_scribes"
     )
     requested_in_encounter = models.ForeignKey(
-        Encounter, null=True, on_delete=models.SET_NULL
+        Encounter, null=True, on_delete=models.SET_NULL, related_name="ambient_scribes"
     )
 
     transcript = models.JSONField(default=dict)

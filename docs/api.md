@@ -2,7 +2,7 @@
 
 Scribe is a metered AI utility: audio/images in, form proposals out. It is **not** a record or a PHI store — the EMR is the system of record, the client is the orchestrator.
 
-All routes are mounted under the plugin prefix `/api/care_scribe/`. Every endpoint requires an authenticated session (`IsAuthenticated`). Sessions and files **404 unless owned by the caller** (`requested_by == request.user`).
+All routes are mounted under the plugin prefix `/api/ambient_scribe/`. Every endpoint requires an authenticated session (`IsAuthenticated`). Sessions and files **404 unless owned by the caller** (`requested_by == request.user`).
 
 Model choice, prompts, and provider are server config (Google/Vertex, `SCRIBE_MODEL`) — there are no per-request model overrides.
 
@@ -351,6 +351,6 @@ On `done`, the session view is also updated: transcribe merges `{chunk_id: {"tex
 
 ---
 
-## Quota & policy (`/api/care_scribe/quota/...`)
+## Quota & policy (`/api/ambient_scribe/quota/...`)
 
 Quota rows are managed via Django admin + the preserved `my-quota` / `accept-tnc` endpoints (unchanged from the prior plugin). Enforcement happens at the enqueue gate above. See [models — ScribeQuota](./models.md#scribequota) for the two-row-type scheme and the checks (`tokens`, `tokens_per_user`, `allow_ocr`, `allow_scribe`, `allow_notes_scribe`, TNC-hash acceptance). Usage is `SUM(token_usage)` over the request log, month-bucketed — no separate counter, no cache.

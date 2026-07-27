@@ -1,7 +1,7 @@
 # Care Scribe
 
-[![Release Status](https://img.shields.io/pypi/v/care_scribe.svg)](https://pypi.python.org/pypi/care_scribe)
-[![Build Status](https://github.com/ohcnetwork/care_scribe/actions/workflows/build.yaml/badge.svg)](https://github.com/ohcnetwork/care_scribe/actions/workflows/build.yaml)
+[![Release Status](https://img.shields.io/pypi/v/ambient_scribe.svg)](https://pypi.python.org/pypi/ambient_scribe)
+[![Build Status](https://github.com/egovhealthcare/ambient_scribe/actions/workflows/build.yaml/badge.svg)](https://github.com/egovhealthcare/ambient_scribe/actions/workflows/build.yaml)
 
 Care Scribe is a plugin for care to add voice auto fill support using Google Cloud Speech-to-Text and generative AI.
 
@@ -24,8 +24,8 @@ To install care scribe, you can add the plugin config in [care/plug_config.py](h
 ...
 
 scribe_plug = Plug(
-    name="care_scribe",
-    package_name="git+https://github.com/ohcnetwork/care_scribe.git",
+    name="ambient_scribe",
+    package_name="git+https://github.com/egovhealthcare/ambient_scribe.git",
     version="@master",
     configs={
         # Model and polling configuration

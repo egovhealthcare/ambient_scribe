@@ -1,6 +1,6 @@
 # CARE Scribe data model (v9)
 
-Four tables in the `care_scribe` app, all extending `care.utils.models.base.BaseModel`. From `BaseModel` every row carries:
+Four tables in the `ambient_scribe` app, all extending `care.utils.models.base.BaseModel`. From `BaseModel` every row carries:
 
 - **`external_id`** — a UUID, and the **only** identity exposed over the API (`id` / `session_id` / `file_id` / `job_id` all speak UUIDs, never the internal integer PK).
 - `created_date`, `modified_date` (auto-managed), `deleted` (soft-delete flag).
@@ -15,7 +15,7 @@ Design invariants:
 
 ## `Scribe` (the dictation session)
 
-Table `care_scribe_scribe`. Conceptually the "session"; the class name stays `Scribe` (no table rename). Never queried to build a prompt — the client sends self-contained requests.
+Table `ambient_scribe_scribe`. Conceptually the "session"; the class name stays `Scribe` (no table rename). Never queried to build a prompt — the client sends self-contained requests.
 
 | Field                    | Type                                                                                 | Notes                                                                                                                                                                                                   |
 | ------------------------ | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -40,7 +40,7 @@ Indexed on `(requested_by, -created_date)`. Convenience properties `audio_file_i
 
 ## `ScribeFile` (one uploaded blob)
 
-Table `care_scribe_scribefile`. A session owns N files (`session.files`). The `file_id` (`external_id`) is the single blob identity in the API and the log; storage paths are never exposed.
+Table `ambient_scribe_scribefile`. A session owns N files (`session.files`). The `file_id` (`external_id`) is the single blob identity in the API and the log; storage paths are never exposed.
 
 | Field              | Type                                                           | Notes                                                                                                 |
 | ------------------ | -------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
@@ -62,7 +62,7 @@ Storage is via `S3FilesManager(BucketType.PATIENT)`. `associating_id` was backfi
 
 ## `ScribeRequestLog` (the job log — append-driven telemetry + quota truth)
 
-Table `care_scribe_scriberequestlog`. **One row per inference call**, created at enqueue time and driven `pending → running → done/failed`. This row _is_ the quota accounting and the durable job state (replacing Celery's ambiguous `PENDING`).
+Table `ambient_scribe_scriberequestlog`. **One row per inference call**, created at enqueue time and driven `pending → running → done/failed`. This row _is_ the quota accounting and the durable job state (replacing Celery's ambiguous `PENDING`).
 
 | Field              | Type                                                          | Notes                                                                                                                                                             |
 | ------------------ | ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -87,7 +87,7 @@ Migration folded the legacy `meta.processings` / `meta.iterations` and the old `
 
 ## `ScribeQuota`
 
-Table `care_scribe_scribequota`. Set via Django admin (no public write endpoint). Two row types on one table, enforced by `clean()`:
+Table `ambient_scribe_scribequota`. Set via Django admin (no public write endpoint). Two row types on one table, enforced by `clean()`:
 
 - **`(facility, user=NULL)`** — a facility budget, with an optional per-user sub-cap.
 - **`(user, facility=NULL)`** — a standalone user budget.

@@ -1,1 +1,1 @@
-"""Unit test package for care_scribe."""
+"""Unit test package for ambient_scribe."""

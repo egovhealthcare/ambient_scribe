@@ -48,9 +48,9 @@ clean-test: ## remove test and coverage artifacts
 	rm -fr .pytest_cache
 
 lint/flake8: ## check style with flake8
-	flake8 care_scribe tests
+	flake8 ambient_scribe tests
 lint/black: ## check style with black
-	black --check care_scribe tests
+	black --check ambient_scribe tests
 
 lint: lint/flake8 lint/black ## check style
 
@@ -61,15 +61,15 @@ test-all: ## run tests on every Python version with tox
 	tox
 
 coverage: ## check code coverage quickly with the default Python
-	coverage run --source care_scribe setup.py test
+	coverage run --source ambient_scribe setup.py test
 	coverage report -m
 	coverage html
 	$(BROWSER) htmlcov/index.html
 
 docs: ## generate Sphinx HTML documentation, including API docs
-	rm -f docs/care_scribe.rst
+	rm -f docs/ambient_scribe.rst
 	rm -f docs/modules.rst
-	sphinx-apidoc -o docs/ care_scribe
+	sphinx-apidoc -o docs/ ambient_scribe
 	$(MAKE) -C docs clean
 	$(MAKE) -C docs html
 	$(BROWSER) docs/_build/html/index.html
